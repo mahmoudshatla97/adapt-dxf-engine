@@ -1,0 +1,24 @@
+{
+  "name": "ADAPT DXF Engine",
+  "short_name": "ADAPT DXF",
+  "description": "ADAPT Builder DXF to professional AutoCAD drawing production engine. Local processing, millimeter output.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#070d19",
+  "theme_color": "#0d1628",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
