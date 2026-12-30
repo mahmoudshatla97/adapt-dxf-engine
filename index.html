@@ -1396,6 +1396,7 @@
       // Client Revisions 1-5 + Drop Panel Revision (all ON by default)
       hatchColsAndWalls: true,
       trimBeamsAtSupports: true,
+      trimBeamBeamIntersections: true,
       trimWallJunctions: true,
       addOpeningCrossLines: true,
       replaceSlabHexWithRect: true,
@@ -1411,6 +1412,10 @@
       rebarTrimmerDia: 12,
       rebarHookLeg: 140,
       rebarRoundMm: 500,
+      rebarIncludeMesh: true,
+      meshBarDia: 10,
+      meshBarSpacing: 200,
+      meshLayerMode: 'bottom',
       rebarIncludeCols: true,
       rebarIncludeOpenings: true,
       rebarIncludeWalls: true,
@@ -2277,6 +2282,166 @@
     return pts;
   }
 
+  // Embedded Mesh Indication Symbol (exact normalized geometry from rein.dxf on layer ES-BOTT. MESH)
+  // Proportionately scaled to slab/drawing size so text is ~100-125 mm and symbol is compact & readable
+  function buildMeshIndicationRecords(cx, cy, scale, zElev, barLabel, layerLabel, layerName, styleName, allocHandle, ownerHandle) {
+    const recs = [];
+    const ox = 2600.0, oy = 1585.0; // Visual center of rein.dxf symbol + leader
+    const tx = (x) => cx + (x - ox) * scale;
+    const ty = (y) => cy + (y - oy) * scale;
+
+    // 1. Cutaway jagged closed polygon (12 vertices from rein.dxf, ACI 3 Green)
+    const patchRaw = [
+      [2841.5, 1707.6], [2774.5, 1694.5], [1703.4, 1396.0], [1738.9, 1450.7],
+      [1613.7, 1404.7], [1650.8, 1462.0], [1955.8, 2404.3], [1992.3, 2350.2],
+      [1998.8, 2483.5], [2037.1, 2426.9], [2785.4, 1778.2], [2721.4, 1765.7]
+    ];
+    const patchPts = patchRaw.map(([x, y]) => ({ x: tx(x), y: ty(y) }));
+    const patchRec = buildClosedLwPolylineRecord(patchPts, zElev, layerName, allocHandle, ownerHandle);
+    patchRec.splice(5, 0, { code: 62, raw: '3' });
+    recs.push(patchRec);
+
+    // 2. Orthogonal mesh cross-hatch inside cutaway patch (ANSI37 grid, ACI 8 Gray, scaled with symbol)
+    const patchCentroid = polyCentroid(patchPts);
+    const hatchRec = [
+      { code: 0, raw: 'HATCH' },
+      { code: 5, raw: allocHandle() },
+      { code: 330, raw: ownerHandle || '1F' },
+      { code: 100, raw: 'AcDbEntity' },
+      { code: 8, raw: layerName },
+      { code: 62, raw: '8' },
+      { code: 100, raw: 'AcDbHatch' },
+      { code: 10, raw: '0.0' }, { code: 20, raw: '0.0' }, { code: 30, raw: fmtNum(zElev) },
+      { code: 210, raw: '0.0' }, { code: 220, raw: '0.0' }, { code: 230, raw: '1.0' },
+      { code: 2, raw: 'ANSI37' },
+      { code: 70, raw: '0' },
+      { code: 71, raw: '0' },
+      { code: 91, raw: '1' },
+      { code: 92, raw: '2' },
+      { code: 72, raw: '0' },
+      { code: 73, raw: '1' },
+      { code: 93, raw: String(patchPts.length) }
+    ];
+    for (const p of patchPts) hatchRec.push({ code: 10, raw: fmtNum(p.x) }, { code: 20, raw: fmtNum(p.y) });
+    hatchRec.push(
+      { code: 97, raw: '0' },
+      { code: 75, raw: '0' },
+      { code: 76, raw: '1' },
+      { code: 52, raw: '0.0' },
+      { code: 41, raw: fmtNum(Math.max(4.0, 22.0 * scale)) },
+      { code: 77, raw: '0' },
+      { code: 78, raw: '2' },
+      { code: 53, raw: '0.0' }, { code: 43, raw: '0.0' }, { code: 44, raw: '0.0' },
+      { code: 45, raw: '0.0' }, { code: 46, raw: fmtNum(160.0 * scale) }, { code: 79, raw: '0' },
+      { code: 53, raw: '90.0' }, { code: 43, raw: '0.0' }, { code: 44, raw: '0.0' },
+      { code: 45, raw: fmtNum(160.0 * scale) }, { code: 46, raw: '0.0' }, { code: 79, raw: '0' },
+      { code: 98, raw: '1' },
+      { code: 10, raw: fmtNum(patchCentroid.x) }, { code: 20, raw: fmtNum(patchCentroid.y) }
+    );
+    recs.push(hatchRec);
+
+    // 3. Two cutaway ARCs from rein.dxf (ACI 3 Green)
+    const arcsRaw = [
+      { x: 2205.73, y: 2128.24, r: 314.50, a1: 97.75, a2: 237.56 },
+      { x: 2120.96, y: 1504.97, r: 314.50, a1: 277.75, a2: 66.25 }
+    ];
+    for (const a of arcsRaw) {
+      recs.push([
+        { code: 0, raw: 'ARC' },
+        { code: 5, raw: allocHandle() },
+        { code: 330, raw: ownerHandle || '1F' },
+        { code: 100, raw: 'AcDbEntity' },
+        { code: 8, raw: layerName },
+        { code: 62, raw: '3' },
+        { code: 100, raw: 'AcDbCircle' },
+        { code: 10, raw: fmtNum(tx(a.x)) },
+        { code: 20, raw: fmtNum(ty(a.y)) },
+        { code: 30, raw: fmtNum(zElev) },
+        { code: 40, raw: fmtNum(a.r * scale) },
+        { code: 100, raw: 'AcDbArc' },
+        { code: 50, raw: fmtNum(a.a1) },
+        { code: 51, raw: fmtNum(a.a2) }
+      ]);
+    }
+
+    // 4. Zigzag break-line polyline inside cutaway (ACI 3 Green)
+    const zigPts = [
+      [2037.0, 1862.8], [2076.5, 1844.5], [2133.7, 1937.9],
+      [2132.4, 1734.5], [2187.1, 1811.7], [2247.6, 1792.8]
+    ].map(([x, y]) => ({ x: tx(x), y: ty(y) }));
+    const zigRec = buildRebarPolylineRecord(zigPts, zElev, layerName, allocHandle, ownerHandle);
+    zigRec.splice(5, 0, { code: 62, raw: '3' });
+    recs.push(zigRec);
+
+    // 5. Leader polyline from cutaway to text shelf (ACI 8 Gray)
+    const shelfEndX = Math.max(5261.0, 3040.0 + Math.max(barLabel.length, layerLabel.length) * 250.0 * 0.65);
+    const ldrPts = [[shelfEndX, 1072.5], [2898.6, 1072.5], [2556.8, 1480.7]].map(([x, y]) => ({ x: tx(x), y: ty(y) }));
+    const ldrRec = buildRebarPolylineRecord(ldrPts, zElev, layerName, allocHandle, ownerHandle);
+    ldrRec.splice(5, 0, { code: 62, raw: '8' });
+    recs.push(ldrRec);
+
+    // 6. Top TEXT (e.g. T10@200) & Bottom TEXT (BOTT. MESH or BOTT. & TOP MESH) on ES-BOTT. MESH (ACI 3 Green)
+    const txtH = Math.round(250.0 * scale);
+    const t1 = buildRebarTextRecord(tx(3041.0), ty(1177.5), zElev, barLabel, 0, txtH, layerName, styleName, allocHandle, ownerHandle);
+    t1.splice(5, 0, { code: 62, raw: '3' });
+    recs.push(t1);
+    const t2 = buildRebarTextRecord(tx(3022.4), ty(686.9), zElev, layerLabel, 0, txtH, layerName, styleName, allocHandle, ownerHandle);
+    t2.splice(5, 0, { code: 62, raw: '3' });
+    recs.push(t2);
+
+    const bbox = {
+      minX: tx(1613.7) - 60, maxX: tx(shelfEndX) + 60,
+      minY: ty(686.9) - 60, maxY: ty(2483.5) + 60,
+      width: (shelfEndX - 1613.7) * scale, height: (2483.5 - 686.9) * scale,
+      textHeightMm: txtH
+    };
+    return { records: recs, bbox };
+  }
+
+  // Permanent Skill: GA Beam-to-Beam Intersection Analyzer (supporting/carrying vs supported/carried)
+  // Continuous-through beam = supporting; terminating/entering beam = supported (trimmed to supporting face)
+  function analyzeBeamBeamIntersections(uniqueBeamPolys) {
+    const entries = [...uniqueBeamPolys.entries()].map(([key, v]) => ({ key, pts: v.pts, bbox: polyBBox2D(v.pts), z: v.z }));
+    const byKey = new Map();
+    const junctions = [];
+    for (let i = 0; i < entries.length; i++) {
+      for (let j = i + 1; j < entries.length; j++) {
+        const A = entries[i], B = entries[j];
+        const a = A.bbox, b = B.bbox;
+        const ovX = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+        const ovY = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+        if (ovX <= 2.0 || ovY <= 2.0) continue; // No interior overlap (end-to-end touching is not a penetration)
+        const aHoriz = a.w >= a.h, bHoriz = b.w >= b.h;
+        if (aHoriz === bHoriz) continue; // Parallel / collinear beams
+
+        const aThroughB = aHoriz ? (a.minX < b.minX - 50 && a.maxX > b.maxX + 50) : (a.minY < b.minY - 50 && a.maxY > b.maxY + 50);
+        const bThroughA = bHoriz ? (b.minX < a.minX - 50 && b.maxX > a.maxX + 50) : (b.minY < a.minY - 50 && b.maxY > a.maxY + 50);
+        let supporting = null, supported = null, reason = '';
+        if (aThroughB && !bThroughA) {
+          supporting = A; supported = B; reason = 'continuous-through';
+        } else if (bThroughA && !aThroughB) {
+          supporting = B; supported = A; reason = 'continuous-through';
+        } else {
+          // Cross or L-corner tie-breaker: wider beam carries narrower; if equal width, longer span carries shorter
+          const wA = Math.min(a.w, a.h), wB = Math.min(b.w, b.h);
+          const lA = Math.max(a.w, a.h), lB = Math.max(b.w, b.h);
+          if (Math.abs(wA - wB) > 5) {
+            supporting = wA > wB ? A : B; supported = wA > wB ? B : A; reason = 'wider-girder';
+          } else {
+            supporting = lA >= lB ? A : B; supported = lA >= lB ? B : A; reason = 'longer-span';
+          }
+        }
+        if (!byKey.has(supported.key)) byKey.set(supported.key, []);
+        byKey.get(supported.key).push(supporting.pts);
+        junctions.push({
+          supportingKey: supporting.key, supportedKey: supported.key, reason,
+          overlapMm: `${Math.round(ovX)}x${Math.round(ovY)}`
+        });
+      }
+    }
+    return { byKey, junctionsFound: junctions.length, junctions };
+  }
+
   // Main Reinforcement Generator — ACI 318-19 Fig. 8.7.4.1.3a + SAMPLE.dxf + Beam-Side Opening Skip + Non-Overlapping Labels
   function generateReinforcementSuite(ctx, opts, allocHandle, modelSpaceHandle, styleName, dimStyleName) {
     const { slabZones, mainSlabBBox, mainSlabThick, cols, walls, openings, beams, drops, zRef } = ctx;
@@ -2294,6 +2459,7 @@
     const L_TXT = 'ES- RFT-TOP-TEXT';
     const L_DIM = 'ES- RFT-TOP-DIM';
     const L_OPN = 'ES-SUR OPENINGS';
+    const L_MESH = 'ES-BOTT. MESH';
 
     const recs = [];
     const boq = [];
@@ -2304,6 +2470,7 @@
       interiorCols: 0, edgeCols: 0, cornerCols: 0,
       colBarsDrawn: 0, hookedBars: 0,
       openingsTrimmed: 0, openingTrimmerBars: 0,
+      openingsSmallIgnored: 0, openingsMediumTrimmed: 0, openingsLargeCount: 0, openingLargePerpBarGroups: 0,
       openingBeamSidesSkipped: 0, openingWallSidesSkipped: 0, openingSlabSidesTrimmed: 0,
       wallsReinforced: 0, wallParallelBars: 0, wallPerpBars: 0,
       leadersDrawn: 0, labelBoxes: [],
@@ -2312,6 +2479,7 @@
       barDiaMm: dia, barSpacingMm: spc,
       aci318Formula: 'c + 0.30*ln1 + 0.30*ln2 (ACI 318-19 Fig. 8.7.4.1.3a, symmetric); distW = c2 + 6*t (exceeds ACI 318-19 8.4.2.2.3 c2+3h)',
       totalSteelM: 0,
+      meshInfo: null,
       columnDetails: [],
       boq
     };
@@ -2324,6 +2492,86 @@
     const occupiedLabelBoxes = [];
     const colAvoidBoxes = cols.map(c => ({ minX: c.bbox.minX - 60, maxX: c.bbox.maxX + 60, minY: c.bbox.minY - 60, maxY: c.bbox.maxY + 60 }));
     const boxesCollide = (a, b) => a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY && a.maxY > b.minY;
+
+    // =========================================================================
+    // 0. GENERAL SLAB REGION SELECTION & MESH INDICATION (Embedded rein.dxf, proportionate scale, centered in Slab Region)
+    // =========================================================================
+    const realSlabRegions = (slabZones || []).filter(z => z.area >= 2e6); // Exclude tiny tags (< 2 m^2)
+    const generalSlabRegion = realSlabRegions.length
+      ? realSlabRegions.reduce((best, z) => (z.area > best.area ? z : best), realSlabRegions[0])
+      : null;
+    const regBBox = generalSlabRegion ? polyBBox2D(generalSlabRegion.pts) : sb;
+
+    if (opts.rebarIncludeMesh !== false) {
+      const mDia = Math.max(6, Math.min(25, parseInt(opts.meshBarDia, 10) || 10));
+      const mSpc = Math.max(75, Math.min(400, parseInt(opts.meshBarSpacing, 10) || 200));
+      const mMode = (opts.meshLayerMode === 'both') ? 'both' : 'bottom';
+      const nLayers = mMode === 'both' ? 2 : 1;
+      const barLbl = `T${mDia}@${mSpc}`;
+      const layerLbl = mMode === 'both' ? 'BOTT. & TOP MESH' : 'BOTT. MESH';
+
+      // Proportionate scale relative to the General Slab Region dimensions (compact, readable, text ~90-120 mm)
+      const meshScale = Number(Math.max(0.36, Math.min(0.48, Math.min(regBBox.w, regBBox.h) / 28000)).toFixed(3));
+      const symW = 3647 * meshScale, symH = 1797 * meshScale;
+      const slabCx = (regBBox.minX + regBBox.maxX) / 2, slabCy = (regBBox.minY + regBBox.maxY) / 2;
+
+      // Avoid openings, columns, and walls while keeping mesh indication strictly inside the General Slab Region
+      const meshObs = [
+        ...openings.map(o => ({ minX: o.bbox.minX - 150, maxX: o.bbox.maxX + 150, minY: o.bbox.minY - 150, maxY: o.bbox.maxY + 150 })),
+        ...cols.map(c => ({ minX: c.bbox.minX - 150, maxX: c.bbox.maxX + 150, minY: c.bbox.minY - 150, maxY: c.bbox.maxY + 150 })),
+        ...walls.map(w => ({ minX: w.bbox.minX - 150, maxX: w.bbox.maxX + 150, minY: w.bbox.minY - 150, maxY: w.bbox.maxY + 150 }))
+      ];
+      let placeCx = slabCx, placeCy = slabCy;
+      const isClearForMesh = (px, py) => {
+        const bx = { minX: px - symW * 0.45, maxX: px + symW * 0.55, minY: py - symH * 0.5, maxY: py + symH * 0.5 };
+        if (bx.minX < regBBox.minX + 150 || bx.maxX > regBBox.maxX - 150 || bx.minY < regBBox.minY + 150 || bx.maxY > regBBox.maxY - 150) return false;
+        if (generalSlabRegion && !pointInPolygon2D(px, py, generalSlabRegion.pts)) return false;
+        return !meshObs.some(o => boxesCollide(bx, o));
+      };
+      if (!isClearForMesh(placeCx, placeCy)) {
+        outerMesh:
+        for (let r = 400; r <= Math.max(regBBox.w, regBBox.h) * 0.45; r += 400) {
+          for (const [dx, dy] of [[0, -r], [0, r], [r, 0], [-r, 0], [r, -r], [-r, -r], [r, r], [-r, r]]) {
+            if (isClearForMesh(slabCx + dx, slabCy + dy)) {
+              placeCx = slabCx + dx; placeCy = slabCy + dy;
+              break outerMesh;
+            }
+          }
+        }
+      }
+
+      const meshSym = buildMeshIndicationRecords(placeCx, placeCy, meshScale, zRef, barLbl, layerLbl, L_MESH, styleName, allocHandle, modelSpaceHandle);
+      for (const r of meshSym.records) recs.push(r);
+      occupiedLabelBoxes.push(meshSym.bbox); // Prevent any rebar label from colliding with the mesh symbol
+
+      // General Slab Region Area & Mesh BOQ calculation (subtract only openings inside the General Slab Region)
+      const grossAreaM2 = generalSlabRegion ? (generalSlabRegion.area / 1e6) : ((regBBox.w * regBBox.h) / 1e6);
+      const openAreaM2 = openings.reduce((s, o) => {
+        const inside = !generalSlabRegion || pointInPolygon2D(o.bbox.cx, o.bbox.cy, generalSlabRegion.pts);
+        return s + (inside ? ((o.bbox.w * o.bbox.h) / 1e6) : 0);
+      }, 0);
+      const netAreaM2 = Math.max(0, grossAreaM2 - openAreaM2);
+      const lapFactor = 1.10;
+      const meshTotalLenM = netAreaM2 * nLayers * 2 * (1000 / mSpc) * lapFactor;
+      const unitWtKgM = (mDia * mDia) / 162.2;
+      const meshTotalWtKg = meshTotalLenM * unitWtKgM;
+      stats.meshInfo = {
+        barLabel: barLbl, layerLabel: layerLbl, diaMm: mDia, spacingMm: mSpc, mode: mMode, nLayers,
+        scale: meshScale, textHeightMm: meshSym.bbox.textHeightMm,
+        symbolW: Math.round(meshSym.bbox.width), symbolH: Math.round(meshSym.bbox.height),
+        regionW: Math.round(regBBox.w), regionH: Math.round(regBBox.h),
+        slabCenter: { x: Math.round(slabCx), y: Math.round(slabCy) },
+        placedCenter: { x: Math.round(placeCx), y: Math.round(placeCy) },
+        grossAreaM2: Number(grossAreaM2.toFixed(2)),
+        openingsAreaM2: Number(openAreaM2.toFixed(2)),
+        netAreaM2: Number(netAreaM2.toFixed(2)),
+        lapFactor,
+        totalLengthM: Number(meshTotalLenM.toFixed(1)),
+        unitWeightKgM: Number(unitWtKgM.toFixed(3)),
+        totalWeightKg: Number(meshTotalWtKg.toFixed(1)),
+        formula: 'L = A_region_net * N_layers * 2_dirs * (1000/spc) * 1.10 (10% lap); Wt = L * (d^2 / 162.2)'
+      };
+    }
 
     // Place a 2-line straddle label with line1 ("T12-200-T") ABOVE the bar and line2 ("L=XXXX") BELOW the bar,
     // centered on the bar/group, sliding along the bar first to avoid overlaps (short leader only if displaced off-bar)
@@ -2668,8 +2916,21 @@
     if (opts.rebarIncludeOpenings && openings.length > 0) {
       const ext = 1000.0;
       const off1 = 140.0, off2 = 215.0;
+      const largePerpLen = 2500.0; // Permanent Rule: openings > 2.0 x 2.0 m get 2.5 m perpendicular top bars on slab sides
+      const calloutStr = `T${dia}-${spc}-T`;
       for (let oi = 0; oi < openings.length; oi++) {
         const ob = openings[oi].bbox;
+
+        // Size Class 1: Small openings (< 0.5 x 0.5 m) -> IGNORE completely for opening reinforcement
+        if (ob.w < 500.0 && ob.h < 500.0) {
+          stats.openingsSmallIgnored++;
+          continue;
+        }
+
+        const isLargeOpening = ob.w > 2000.0 && ob.h > 2000.0;
+        if (isLargeOpening) stats.openingsLargeCount++;
+        else stats.openingsMediumTrimmed++;
+
         const targetH = roundUpTo(ob.w + 2 * ext, roundStep);
         const targetV = roundUpTo(ob.h + 2 * ext, roundStep);
         const x1 = clampX(ob.cx - targetH / 2), x2 = clampX(ob.cx + targetH / 2);
@@ -2703,6 +2964,51 @@
 
         if (hBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Horiz`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenH, distWidthMm: Math.round(ob.w), count: hBars, totalM: Number(((hBars * lenH) / 1000).toFixed(2)) });
         if (vBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Vert`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenV, distWidthMm: Math.round(ob.h), count: vBars, totalM: Number(((vBars * lenV) / 1000).toFixed(2)) });
+
+        // Size Class 3: Large openings (> 2.0 x 2.0 m) -> Top additional bars PERPENDICULAR to each SLAB side
+        // Bar length ALWAYS 2500 mm (2.5 m); distribution width = opening side length perpendicular to bar; yellow dot at bar-dim intersection
+        if (isLargeOpening) {
+          const addLargeOpeningPerp = (sideName) => {
+            const isTop = sideName === 'top', isBot = sideName === 'bottom', isLeft = sideName === 'left';
+            if (isTop || isBot) {
+              // Vertical bar (length 2500 mm) perpendicular to top/bottom edge, distributed horizontally across ob.w
+              const by0 = isTop ? clampY(ob.maxY + cover) : clampY(ob.minY - cover);
+              const by1 = isTop ? clampY(by0 + largePerpLen) : clampY(by0 - largePerpLen);
+              const bx = ob.cx;
+              const dimY = (by0 + by1) / 2;
+              recs.push(buildRebarPolylineRecord([{ x: bx, y: by0 }, { x: bx, y: by1 }], zRef, L_TOP, allocHandle, modelSpaceHandle));
+              recs.push(buildLinearDimensionRecord(
+                { x: ob.minX, y: by0 }, { x: ob.maxX, y: by0 }, { x: ob.maxX, y: dimY }, { x: bx, y: dimY + 105 },
+                0.0, ob.w, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+              ));
+              for (const r of buildRebarDotRecords(bx, dimY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+              placeStraddleLabel(bx, isTop ? (dimY + 450) : (dimY - 450), true, Math.abs(by1 - by0), calloutStr, `L=${largePerpLen}`, barTextH);
+              const cnt = Math.max(2, Math.ceil(ob.w / spc) + 1);
+              stats.openingLargePerpBarGroups++;
+              boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: largePerpLen, distWidthMm: Math.round(ob.w), count: cnt, totalM: Number(((cnt * largePerpLen) / 1000).toFixed(2)) });
+            } else {
+              // Horizontal bar (length 2500 mm) perpendicular to left/right edge, distributed vertically across ob.h
+              const bx0 = isLeft ? clampX(ob.minX - cover) : clampX(ob.maxX + cover);
+              const bx1 = isLeft ? clampX(bx0 - largePerpLen) : clampX(bx0 + largePerpLen);
+              const by = ob.cy;
+              const dimX = (bx0 + bx1) / 2;
+              recs.push(buildRebarPolylineRecord([{ x: bx0, y: by }, { x: bx1, y: by }], zRef, L_TOP, allocHandle, modelSpaceHandle));
+              recs.push(buildLinearDimensionRecord(
+                { x: bx0, y: ob.minY }, { x: bx0, y: ob.maxY }, { x: dimX, y: ob.maxY }, { x: dimX - 105, y: by },
+                90.0, ob.h, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+              ));
+              for (const r of buildRebarDotRecords(dimX, by, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+              placeStraddleLabel(isLeft ? (dimX - 450) : (dimX + 450), by, false, Math.abs(bx1 - bx0), calloutStr, `L=${largePerpLen}`, barTextH);
+              const cnt = Math.max(2, Math.ceil(ob.h / spc) + 1);
+              stats.openingLargePerpBarGroups++;
+              boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: largePerpLen, distWidthMm: Math.round(ob.h), count: cnt, totalM: Number(((cnt * largePerpLen) / 1000).toFixed(2)) });
+            }
+          };
+          if (sTop === 'slab') addLargeOpeningPerp('top');
+          if (sBot === 'slab') addLargeOpeningPerp('bottom');
+          if (sLeft === 'slab') addLargeOpeningPerp('left');
+          if (sRight === 'slab') addLargeOpeningPerp('right');
+        }
       }
     }
 
@@ -2824,6 +3130,42 @@
         }
       }
       recs.push(buildRebarTextRecord(tx0 + 250, tyBot + 180, zRef, `TOTAL BARS: ${boq.reduce((s, x) => s + x.count, 0)}   |   TOTAL LENGTH: ${stats.totalSteelM.toFixed(1)} m   |   ROUNDING: ${roundStep} mm`, 0, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+
+      // Separate Dedicated General Slab Mesh BOQ Section directly below Additional Bar Schedule
+      if (stats.meshInfo) {
+        const mi = stats.meshInfo;
+        const mTop = tyBot - 750;
+        const mRows = 4; // Title + Header + Mesh Row + Formula Note
+        const mBot = mTop - mRows * rowH;
+        const mCols = [1600, 1700, 2200, 1900, 2000, 2000]; // sums to 11400 = tblW
+        boqBBox.minY = mBot;
+
+        recs.push(buildClosedLwPolylineRecord([
+          { x: tx0, y: mBot }, { x: tx0 + tblW, y: mBot }, { x: tx0 + tblW, y: mTop }, { x: tx0, y: mTop }
+        ], zRef, L_DIM, allocHandle, modelSpaceHandle));
+        for (let r = 1; r < mRows; r++) {
+          recs.push(buildLineRecord({ x: tx0, y: mTop - r * rowH }, { x: tx0 + tblW, y: mTop - r * rowH }, zRef, L_DIM, allocHandle, modelSpaceHandle));
+        }
+        let mxOff = tx0;
+        for (let c = 0; c < mCols.length - 1; c++) {
+          mxOff += mCols[c];
+          recs.push(buildLineRecord({ x: mxOff, y: mTop - rowH }, { x: mxOff, y: mBot + rowH }, zRef, L_DIM, allocHandle, modelSpaceHandle));
+        }
+        recs.push(buildRebarTextRecord(tx0 + 250, mTop - 380, zRef, 'GENERAL SLAB MESH SCHEDULE / BOQ (SEPARATE SECTION)', 0, 240, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        const mHdrs = ['MESH', 'BAR', 'LAYERS', 'NET AREA(m2)', 'TOT LEN(m)', 'EST WT(kg)'];
+        let mhx = tx0;
+        for (let c = 0; c < mHdrs.length; c++) {
+          recs.push(buildRebarTextRecord(mhx + 120, mTop - rowH - 370, zRef, mHdrs[c], 0, 195, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          mhx += mCols[c];
+        }
+        const mVals = ['M01', mi.barLabel, mi.layerLabel, mi.netAreaM2.toFixed(1), mi.totalLengthM.toFixed(1), mi.totalWeightKg.toFixed(0)];
+        let mrx = tx0;
+        for (let c = 0; c < mVals.length; c++) {
+          recs.push(buildRebarTextRecord(mrx + 120, mTop - 2 * rowH - 370, zRef, mVals[c], 0, 200, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          mrx += mCols[c];
+        }
+        recs.push(buildRebarTextRecord(tx0 + 200, mBot + 170, zRef, `FORMULA: L = A_net(${mi.netAreaM2}m2) x ${mi.nLayers}L x 2dir x (1000/${mi.spacingMm}) x 1.10(lap) | Wt = L x ${mi.unitWeightKgM} kg/m`, 0, 165, L_TXT, styleName, allocHandle, modelSpaceHandle));
+      }
     }
 
     return { records: recs, stats, boqBBox };
@@ -3758,6 +4100,7 @@
     // IMPORTANT: Exclude any Case A drop panel footprint from columns so drop panels are NEVER hatched as columns!
     const uniqueColPolys = new Map();  // footprintKey -> { pts, z }
     const uniqueWallPolys = new Map(); // footprintKey -> { pts, z }
+    const uniqueBeamPolys = new Map(); // footprintKey -> { pts, z }
     const uniqueOpenPolys = new Map(); // footprintKey -> { pts, z }
     const slabHexCenters = [];         // { x, y, z } in mm for matching slab MTEXTs
 
@@ -3774,6 +4117,8 @@
           if (!uniqueColPolys.has(fpKey) || zMm === 4000) uniqueColPolys.set(fpKey, { pts: sPts, z: zMm });
         } else if (m.category === 'wall') {
           if (!uniqueWallPolys.has(fpKey) || zMm === 4000) uniqueWallPolys.set(fpKey, { pts: sPts, z: zMm });
+        } else if (m.category === 'beam' && e.pts.length === 4) {
+          if (!uniqueBeamPolys.has(fpKey)) uniqueBeamPolys.set(fpKey, { pts: sPts, z: zMm });
         } else if (m.category === 'slab_opening') {
           if (!uniqueOpenPolys.has(fpKey)) uniqueOpenPolys.set(fpKey, { pts: sPts, z: zMm });
         }
@@ -3793,6 +4138,12 @@
       ...wallJunc.walls.flatMap(w => w.trimmedRects)
     ];
 
+    // Permanent Skill: GA Beam-to-Beam Intersection Analysis (supporting vs supported beams across whole plan)
+    const beamBeamInfo = (opts.trimBeamsAtSupports && opts.trimBeamBeamIntersections !== false && uniqueBeamPolys.size > 1)
+      ? analyzeBeamBeamIntersections(uniqueBeamPolys)
+      : { byKey: new Map(), junctionsFound: 0, junctions: [] };
+    const beamBBoxByKey = [...uniqueBeamPolys.entries()].map(([key, v]) => ({ key, bbox: polyBBox2D(v.pts) }));
+
     // Determine entity deletions, additions, and target layers
     const deletedReasons = {
       poly3dFaces: 0, dupHorizPolys: 0, dupMtexts: 0, dupLoadSegments: 0, zeroLength: 0,
@@ -3806,6 +4157,9 @@
     const revStats = {
       trimmedBeamEntities: 0,
       trimmedBeamSegments: 0,
+      beamBeamJunctionsFound: beamBeamInfo.junctionsFound,
+      beamBeamTrimmedEntities: 0,
+      beamBeamTrimmedSegments: 0,
       wallJunctionsFound: wallJunc.totalJunctions,
       wallJunctionsCase1: wallJunc.case1Count,
       wallJunctionsCase2: wallJunc.case2Count,
@@ -4024,15 +4378,21 @@
         }
       }
 
-      // Revision 2: Trim beam LWPOLYLINE & 3D POLYLINE side faces flush at column/wall faces
-      if (opts.trimBeamsAtSupports && m && m.category === 'beam' && supportObstacles.length > 0) {
+      // Revision 2 + Revision 6: Trim beam LWPOLYLINE & 3D POLYLINE side faces flush at column/wall faces AND supporting beam faces
+      if (opts.trimBeamsAtSupports && m && m.category === 'beam' && (supportObstacles.length > 0 || beamBeamInfo.junctionsFound > 0)) {
         if (e.type === 'LWPOLYLINE' && e.closed && e.pts.length === 4) {
           const sPts = e.pts.map(p => ({ x: p.x * scaleFactor, y: p.y * scaleFactor }));
           const zMm = opts.flattenZToZero ? 0 : e.elevation * scaleFactor;
-          const trimRes = computeTrimmedBeamRects(sPts, supportObstacles);
+          const bbObs = beamBeamInfo.byKey.get(polyFootprintKey(sPts)) || [];
+          const allBeamObs = bbObs.length > 0 ? [...supportObstacles, ...bbObs] : supportObstacles;
+          const trimRes = allBeamObs.length > 0 ? computeTrimmedBeamRects(sPts, allBeamObs) : { trimmed: false };
           if (trimRes.trimmed) {
             revStats.trimmedBeamEntities++;
             revStats.trimmedBeamSegments += trimRes.cutsCount;
+            if (bbObs.length > 0) {
+              const bbOnly = computeTrimmedBeamRects(sPts, bbObs);
+              if (bbOnly.trimmed) { revStats.beamBeamTrimmedEntities++; revStats.beamBeamTrimmedSegments += bbOnly.cutsCount; }
+            }
             if (trimRes.rects.length === 0) {
               deletedReasons.trimmedInteriorBeamFaces++;
             } else {
@@ -4058,10 +4418,25 @@
           if (uniqXY.length === 2) {
             const zBot = Math.min(...sPts3.map(p => p.z));
             const zTop = Math.max(...sPts3.map(p => p.z));
-            const segRes = trimSegmentAgainstObstacles(uniqXY[0], uniqXY[1], supportObstacles);
+            let bbObs = [];
+            if (beamBeamInfo.junctionsFound > 0) {
+              for (const bm of beamBBoxByKey) {
+                const b = bm.bbox;
+                if (uniqXY.every(u => u.x >= b.minX - 5 && u.x <= b.maxX + 5 && u.y >= b.minY - 5 && u.y <= b.maxY + 5)) {
+                  const obs = beamBeamInfo.byKey.get(bm.key);
+                  if (obs && obs.length) { bbObs = obs; break; }
+                }
+              }
+            }
+            const allBeamObs = bbObs.length > 0 ? [...supportObstacles, ...bbObs] : supportObstacles;
+            const segRes = allBeamObs.length > 0 ? trimSegmentAgainstObstacles(uniqXY[0], uniqXY[1], allBeamObs) : { trimmed: false };
             if (segRes.trimmed) {
               revStats.trimmedBeamEntities++;
               revStats.trimmedBeamSegments++;
+              if (bbObs.length > 0 && trimSegmentAgainstObstacles(uniqXY[0], uniqXY[1], bbObs).trimmed) {
+                revStats.beamBeamTrimmedEntities++;
+                revStats.beamBeamTrimmedSegments++;
+              }
               if (segRes.segs.length === 0) {
                 deletedReasons.trimmedInteriorBeamFaces++;
               } else {
@@ -4233,6 +4608,9 @@
       usedTargetLayers.set('ES- RFT-TOP-TEXT', { name: 'ES- RFT-TOP-TEXT', color: 3, lineweight: 0.00, linetype: 'Continuous', visible: true });
       usedTargetLayers.set('ES- RFT-TOP-DIM', { name: 'ES- RFT-TOP-DIM', color: 8, lineweight: 0.00, linetype: 'Continuous', visible: true });
       usedTargetLayers.set('ES-SUR OPENINGS', { name: 'ES-SUR OPENINGS', color: 6, lineweight: 0.00, linetype: 'Continuous', visible: true });
+      if (opts.rebarIncludeMesh !== false) {
+        usedTargetLayers.set('ES-BOTT. MESH', { name: 'ES-BOTT. MESH', color: 7, lineweight: 0.00, linetype: 'Continuous', visible: true });
+      }
 
       // Collect slab zones with thickness for column distribution width calculation
       const slabZones = [];
@@ -5617,6 +5995,8 @@
           <div class="opt-item"><input type="checkbox" id="optRftCols" ${o.rebarIncludeCols ? 'checked' : ''}><div><label for="optRftCols">Column Top Additional Bars (Both Directions)</label><small>Drop width if drop exists, else Span/6 each side; dist = col + 3&times;t each side; hooked at slab edges.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optRftOpen" ${o.rebarIncludeOpenings ? 'checked' : ''}><div><label for="optRftOpen">Opening Trimmer Bars (<code>ES-SUR OPENINGS</code>)</label><small>2 parallel bars per edge (140/215 mm offset, +1000 mm past corners) around every opening.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optRftWalls" ${o.rebarIncludeWalls ? 'checked' : ''}><div><label for="optRftWalls">Core &amp; Shear Wall Bars (Parallel + Hooked Perp)</label><small>Parallel bars (+1000 mm past ends) &amp; perpendicular hooked bars on every wall/core.</small></div></div>
+          <div class="opt-item"><input type="checkbox" id="optRftMesh" ${o.rebarIncludeMesh !== false ? 'checked' : ''}><div><label for="optRftMesh">General Slab Mesh Indication (<code>ES-BOTT. MESH</code>)</label><small>Embeds proportionate <code>rein.dxf</code> cutaway symbol at open slab center + dedicated Mesh BOQ section.</small></div></div>
+          <div class="opt-item"><div style="width:100%;"><label>Slab Mesh Bar, Spacing &amp; Layers</label><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:5px;"><span>T</span><input type="number" id="inpMeshDia" min="6" max="25" step="2" value="${o.meshBarDia || 10}" style="width:56px;" class="mono"><span>@</span><input type="number" id="inpMeshSpc" min="75" max="400" step="5" value="${o.meshBarSpacing || 200}" style="width:64px;" class="mono"><span>mm</span><select id="selMeshMode" style="width:auto;padding:4px 8px;"><option value="bottom" ${(o.meshLayerMode || 'bottom') === 'bottom' ? 'selected' : ''}>Bottom Only (BOTT. MESH)</option><option value="both" ${o.meshLayerMode === 'both' ? 'selected' : ''}>Bottom + Top (BOTT. &amp; TOP MESH)</option></select></div></div></div>
           <div class="opt-item"><input type="checkbox" id="optRftBoq" ${o.rebarIncludeBoq ? 'checked' : ''}><div><label for="optRftBoq">Draw Bar Schedule / BOQ Table Beside Plan</label><small>Places tabulated Mark, Element, Bar, Length, Dist. Width, Qty &amp; Total Length in Model Space.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optRftLayout" ${o.rebarIncludeLayout ? 'checked' : ''}><div><label for="optRftLayout">Create <code>RFT</code> Paper-Space Layout (A1 Frame)</label><small>Renames Layout2 &rarr; <code>RFT</code> with A1 frame &amp; centered viewport framing plan + BOQ.</small></div></div>
         </div>
@@ -5632,13 +6012,23 @@
       <div class="card">
         <div class="card-hdr"><h2>Bar Schedule / BOQ</h2><span class="pill ok">Included in DXF &amp; RFT Layout</span></div>
         <div class="table-wrap"><table><thead><tr><th>Mark</th><th>Element</th><th>Bar</th><th>Length (mm)</th><th>Dist. Width (mm)</th><th>Count</th><th>Total (m)</th></tr></thead><tbody>${boqRows}</tbody></table></div>
-      </div>` : `<div class="alert info">Click <strong>Generate Reinforcement</strong> to compute top additional bars, opening trimmers, core/wall bars, BOQ schedule, and <code>RFT</code> layout from the GA geometry.</div>`}`;
+      </div>
+      ${rb.meshInfo ? `
+      <div class="card">
+        <div class="card-hdr"><h2>General Slab Mesh Schedule / BOQ (Separate Section)</h2><span class="pill ok">${esc(rb.meshInfo.barLabel)} &mdash; ${esc(rb.meshInfo.layerLabel)}</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Mesh</th><th>Bar</th><th>Layers</th><th>Net Area (m&sup2;)</th><th>Total Length (m)</th><th>Unit Wt (kg/m)</th><th>Est. Weight (kg)</th></tr></thead><tbody><tr><td class="mono"><strong>M01</strong></td><td class="mono">${esc(rb.meshInfo.barLabel)}</td><td>${esc(rb.meshInfo.layerLabel)}</td><td class="mono">${rb.meshInfo.netAreaM2.toFixed(2)}</td><td class="mono">${rb.meshInfo.totalLengthM.toFixed(1)} m</td><td class="mono">${rb.meshInfo.unitWeightKgM.toFixed(3)}</td><td class="mono"><strong>${rb.meshInfo.totalWeightKg.toFixed(0)} kg</strong></td></tr></tbody></table></div>
+        <p style="font-size:11px;color:var(--muted);margin-top:8px;">Formula: <code>${esc(rb.meshInfo.formula)}</code> | Symbol scale: <code>${rb.meshInfo.scale}</code> (${rb.meshInfo.symbolW}&times;${rb.meshInfo.symbolH} mm, text ${rb.meshInfo.textHeightMm} mm) placed at (${rb.meshInfo.placedCenter.x}, ${rb.meshInfo.placedCenter.y}) mm.</p>
+      </div>` : ''}` : `<div class="alert info">Click <strong>Generate Reinforcement</strong> to compute top additional bars, opening trimmers, core/wall bars, mesh indication, BOQ schedules, and <code>RFT</code> layout from the GA geometry.</div>`}`;
 
     const bind = (id, key) => { document.getElementById(id).onchange = (ev) => { rec.options[key] = ev.target.checked; }; };
     bind('optGenRebar', 'generateRebar');
     bind('optRftCols', 'rebarIncludeCols');
     bind('optRftOpen', 'rebarIncludeOpenings');
     bind('optRftWalls', 'rebarIncludeWalls');
+    bind('optRftMesh', 'rebarIncludeMesh');
+    document.getElementById('inpMeshDia').onchange = (ev) => { rec.options.meshBarDia = parseInt(ev.target.value, 10) || 10; };
+    document.getElementById('inpMeshSpc').onchange = (ev) => { rec.options.meshBarSpacing = parseInt(ev.target.value, 10) || 200; };
+    document.getElementById('selMeshMode').onchange = (ev) => { rec.options.meshLayerMode = ev.target.value === 'both' ? 'both' : 'bottom'; };
     bind('optRftBoq', 'rebarIncludeBoq');
     bind('optRftLayout', 'rebarIncludeLayout');
     document.getElementById('inpRebarDia').onchange = (ev) => { rec.options.rebarDia = parseInt(ev.target.value, 10) || 12; };
