@@ -1410,7 +1410,7 @@
       rebarSpacing: 200,
       rebarTrimmerDia: 12,
       rebarHookLeg: 140,
-      rebarRoundMm: 50,
+      rebarRoundMm: 500,
       rebarIncludeCols: true,
       rebarIncludeOpenings: true,
       rebarIncludeWalls: true,
@@ -2284,10 +2284,11 @@
     const spc = Math.max(75, Math.min(400, parseInt(opts.rebarSpacing, 10) || 200));
     const trimDia = Math.max(8, Math.min(32, parseInt(opts.rebarTrimmerDia, 10) || dia));
     const hookLeg = Math.max(80, Math.min(300, parseFloat(opts.rebarHookLeg) || 140));
-    const roundStep = Math.max(10, parseInt(opts.rebarRoundMm, 10) || 50);
+    const roundStep = Math.max(50, parseInt(opts.rebarRoundMm, 10) || 500);
+    const roundUpTo = (val, step) => Math.ceil((val - 1e-6) / step) * step;
     const cover = 50.0;
-    const barTextH = 150.0;  // Scaled down from 250 mm for crisp non-overlapping legibility
-    const trimTextH = 125.0; // Compact opening trimmer label height
+    const barTextH = 115.0;  // Reduced rebar label height (crisp, readable, non-overlapping)
+    const trimTextH = 100.0; // Compact opening trimmer label height
 
     const L_TOP = 'ES- RFT-TOP';
     const L_TXT = 'ES- RFT-TOP-TEXT';
@@ -2473,22 +2474,30 @@
         const calloutStr = `T${dia}-${spc}-T`;
 
         // --- X-Direction (Horizontal) Top Bar ---
-        // Centered on column horizontal centerline y = cb.cy; distributed vertically (Y)
+        // Centered on column horizontal centerline y = cb.cy; distributed vertically (Y); length rounded UP to roundStep (500 mm)
         const lnL = findClearSpan(cb, 'L'), lnR = findClearSpan(cb, 'R');
         const symHalfExtX = Math.max(0.30 * lnL, 0.30 * lnR, drop ? (drop.bbox.w - cb.w) / 2 : 0);
         const symHalfLenX = cb.w / 2 + symHalfExtX;
         const maxAvailL = cb.cx - (sb.minX + cover), maxAvailR = (sb.maxX - cover) - cb.cx;
+        const hooksX = (nearL ? hookLeg : 0) + (nearR ? hookLeg : 0);
         let xStart, xEnd;
         if (!nearL && !nearR) {
-          const hLen = Math.min(symHalfLenX, maxAvailL, maxAvailR);
+          const targetLenX = roundUpTo(cb.w + 2 * symHalfExtX, roundStep);
+          const hLen = Math.min(targetLenX / 2, maxAvailL, maxAvailR);
           xStart = cb.cx - hLen; xEnd = cb.cx + hLen;
         } else {
           xStart = nearL ? (sb.minX + cover) : clampX(cb.cx - symHalfLenX);
           xEnd = nearR ? (sb.maxX - cover) : clampX(cb.cx + symHalfLenX);
+          const targetTotalX = roundUpTo(Math.abs(xEnd - xStart) + hooksX, roundStep);
+          const extraX = targetTotalX - (Math.abs(xEnd - xStart) + hooksX);
+          if (extraX > 0.5) {
+            if (!nearR) xEnd = clampX(xEnd + extraX);
+            else if (!nearL) xStart = clampX(xStart - extraX);
+          }
         }
         const aciLenX = cb.w + 0.30 * lnL + 0.30 * lnR;
         const useDropX = drop && drop.bbox.w >= aciLenX;
-        const actualLenX = roundNearest(Math.abs(xEnd - xStart) + (nearL ? hookLeg : 0) + (nearR ? hookLeg : 0), roundStep);
+        const actualLenX = roundUpTo(Math.abs(xEnd - xStart) + hooksX, roundStep);
 
         // Distribution width along Y (TWO CASES ONLY):
         // (a) Drop panel exists -> full drop panel height in Y
@@ -2518,7 +2527,7 @@
         const prefDimX = nearR ? (cb.minX - 420) : (cb.maxX + 420);
         const dimXPos = Math.max(xStart + 180, Math.min(xEnd - 180, clampX(prefDimX)));
         recs.push(buildLinearDimensionRecord(
-          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, { x: dimXPos - 140, y: (dY1 + dY2) / 2 },
+          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, { x: dimXPos - 105, y: (dY1 + dY2) / 2 },
           90.0, distWY, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
         ));
         stats.distDimsDrawn++;
@@ -2534,22 +2543,30 @@
         boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
 
         // --- Y-Direction (Vertical) Top Bar ---
-        // Centered on column vertical centerline x = cb.cx; distributed horizontally (X)
+        // Centered on column vertical centerline x = cb.cx; distributed horizontally (X); length rounded UP to roundStep (500 mm)
         const lnD = findClearSpan(cb, 'D'), lnU = findClearSpan(cb, 'U');
         const symHalfExtY = Math.max(0.30 * lnD, 0.30 * lnU, drop ? (drop.bbox.h - cb.h) / 2 : 0);
         const symHalfLenY = cb.h / 2 + symHalfExtY;
         const maxAvailD = cb.cy - (sb.minY + cover), maxAvailU = (sb.maxY - cover) - cb.cy;
+        const hooksY = (nearD ? hookLeg : 0) + (nearU ? hookLeg : 0);
         let yStart, yEnd;
         if (!nearD && !nearU) {
-          const hLen = Math.min(symHalfLenY, maxAvailD, maxAvailU);
+          const targetLenY = roundUpTo(cb.h + 2 * symHalfExtY, roundStep);
+          const hLen = Math.min(targetLenY / 2, maxAvailD, maxAvailU);
           yStart = cb.cy - hLen; yEnd = cb.cy + hLen;
         } else {
           yStart = nearD ? (sb.minY + cover) : clampY(cb.cy - symHalfLenY);
           yEnd = nearU ? (sb.maxY - cover) : clampY(cb.cy + symHalfLenY);
+          const targetTotalY = roundUpTo(Math.abs(yEnd - yStart) + hooksY, roundStep);
+          const extraY = targetTotalY - (Math.abs(yEnd - yStart) + hooksY);
+          if (extraY > 0.5) {
+            if (!nearU) yEnd = clampY(yEnd + extraY);
+            else if (!nearD) yStart = clampY(yStart - extraY);
+          }
         }
         const aciLenY = cb.h + 0.30 * lnD + 0.30 * lnU;
         const useDropY = drop && drop.bbox.h >= aciLenY;
-        const actualLenY = roundNearest(Math.abs(yEnd - yStart) + (nearD ? hookLeg : 0) + (nearU ? hookLeg : 0), roundStep);
+        const actualLenY = roundUpTo(Math.abs(yEnd - yStart) + hooksY, roundStep);
 
         // Distribution width along X (TWO CASES ONLY):
         // (a) Drop panel exists -> full drop panel width in X
@@ -2579,7 +2596,7 @@
         const prefDimY = nearU ? (cb.minY - 420) : (cb.maxY + 420);
         const dimYPos = Math.max(yStart + 180, Math.min(yEnd - 180, clampY(prefDimY)));
         recs.push(buildLinearDimensionRecord(
-          { x: dX1, y: cb.cy }, { x: dX2, y: cb.cy }, { x: dX2, y: dimYPos }, { x: (dX1 + dX2) / 2, y: dimYPos + 140 },
+          { x: dX1, y: cb.cy }, { x: dX2, y: cb.cy }, { x: dX2, y: dimYPos }, { x: (dX1 + dX2) / 2, y: dimYPos + 105 },
           0.0, distWX, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
         ));
         stats.distDimsDrawn++;
@@ -2653,10 +2670,12 @@
       const off1 = 140.0, off2 = 215.0;
       for (let oi = 0; oi < openings.length; oi++) {
         const ob = openings[oi].bbox;
-        const x1 = clampX(ob.minX - ext), x2 = clampX(ob.maxX + ext);
-        const y1 = clampY(ob.minY - ext), y2 = clampY(ob.maxY + ext);
-        const lenH = roundNearest(x2 - x1, roundStep);
-        const lenV = roundNearest(y2 - y1, roundStep);
+        const targetH = roundUpTo(ob.w + 2 * ext, roundStep);
+        const targetV = roundUpTo(ob.h + 2 * ext, roundStep);
+        const x1 = clampX(ob.cx - targetH / 2), x2 = clampX(ob.cx + targetH / 2);
+        const y1 = clampY(ob.cy - targetV / 2), y2 = clampY(ob.cy + targetV / 2);
+        const lenH = roundUpTo(x2 - x1, roundStep);
+        const lenV = roundUpTo(y2 - y1, roundStep);
 
         const checkSide = (side) => {
           if (edgeTouchesBoxes(ob, side, wallBoxes)) { stats.openingWallSidesSkipped++; return 'wall'; }
@@ -2699,9 +2718,10 @@
         stats.wallsReinforced++;
 
         if (isHoriz) {
-          const px1 = clampX(wb.minX - extW), px2 = clampX(wb.maxX + extW);
+          const targetP = roundUpTo(wb.w + 2 * extW, roundStep);
+          const px1 = clampX(wb.cx - targetP / 2), px2 = clampX(wb.cx + targetP / 2);
           const py = clampY(wb.maxY + 200);
-          const pLen = roundNearest(px2 - px1, roundStep);
+          const pLen = roundUpTo(px2 - px1, roundStep);
           recs.push(buildRebarPolylineRecord([{ x: px1, y: py }, { x: px2, y: py }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((px1 + px2) / 2, py, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
           placeStraddleLabel((px1 + px2) / 2, py, false, px2 - px1, calloutStr, `L=${pLen}`, barTextH);
@@ -2711,10 +2731,12 @@
 
           const lnU = findClearSpan(wb, 'U'), lnD = findClearSpan(wb, 'D');
           const goUp = lnU >= lnD;
-          const perpLen = Math.max(1800, roundNearest(0.30 * (goUp ? lnU : lnD) + wb.h / 2, roundStep));
+          const rawPerp = Math.max(1800, 0.30 * (goUp ? lnU : lnD) + wb.h / 2);
+          const targetPerp = roundUpTo(rawPerp + hookLeg, roundStep);
+          const drawnPerp = Math.max(1200, targetPerp - hookLeg);
           const y0 = wb.cy;
-          const y1 = goUp ? clampY(y0 + perpLen) : clampY(y0 - perpLen);
-          const actualPerp = roundNearest(Math.abs(y1 - y0) + hookLeg, roundStep);
+          const y1 = goUp ? clampY(y0 + drawnPerp) : clampY(y0 - drawnPerp);
+          const actualPerp = roundUpTo(Math.abs(y1 - y0) + hookLeg, roundStep);
           const ptsP = buildHookedBarPoints(wb.cx, y0, wb.cx, y1, true, false, hookLeg, 1);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(wb.cx, (y0 + y1) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
@@ -2724,9 +2746,10 @@
           const perpCnt = Math.max(2, Math.ceil(wb.w / spc) + 1);
           boq.push({ mark: nextMark('WN'), element: `Wall ${wi + 1} Perp`, callout: calloutStr, dia, spc, lengthMm: actualPerp, distWidthMm: Math.round(wb.w), count: perpCnt, totalM: Number(((perpCnt * actualPerp) / 1000).toFixed(2)) });
         } else {
-          const py1 = clampY(wb.minY - extW), py2 = clampY(wb.maxY + extW);
+          const targetP = roundUpTo(wb.h + 2 * extW, roundStep);
+          const py1 = clampY(wb.cy - targetP / 2), py2 = clampY(wb.cy + targetP / 2);
           const px = clampX(wb.minX - 200);
-          const pLen = roundNearest(py2 - py1, roundStep);
+          const pLen = roundUpTo(py2 - py1, roundStep);
           recs.push(buildRebarPolylineRecord([{ x: px, y: py1 }, { x: px, y: py2 }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(px, (py1 + py2) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
           placeStraddleLabel(px, (py1 + py2) / 2, true, py2 - py1, calloutStr, `L=${pLen}`, barTextH);
@@ -2736,10 +2759,12 @@
 
           const lnR = findClearSpan(wb, 'R'), lnL = findClearSpan(wb, 'L');
           const goRight = lnR >= lnL;
-          const perpLen = Math.max(1800, roundNearest(0.30 * (goRight ? lnR : lnL) + wb.w / 2, roundStep));
+          const rawPerp = Math.max(1800, 0.30 * (goRight ? lnR : lnL) + wb.w / 2);
+          const targetPerp = roundUpTo(rawPerp + hookLeg, roundStep);
+          const drawnPerp = Math.max(1200, targetPerp - hookLeg);
           const x0 = wb.cx;
-          const x1 = goRight ? clampX(x0 + perpLen) : clampX(x0 - perpLen);
-          const actualPerp = roundNearest(Math.abs(x1 - x0) + hookLeg, roundStep);
+          const x1 = goRight ? clampX(x0 + drawnPerp) : clampX(x0 - drawnPerp);
+          const actualPerp = roundUpTo(Math.abs(x1 - x0) + hookLeg, roundStep);
           const ptsP = buildHookedBarPoints(x0, wb.cy, x1, wb.cy, true, false, hookLeg, 1);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((x0 + x1) / 2, wb.cy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
@@ -4264,7 +4289,7 @@
         beams: gaBeams,
         drops: dropInfo.detected,
         zRef
-      }, opts, allocHandle, modelSpaceHandle, activeTextStyle.name || SAMPLE_TEXT_STYLE.name, activeDimStyle.name || 'EC-100');
+      }, opts, allocHandle, modelSpaceHandle, activeTextStyle.name || SAMPLE_TEXT_STYLE.name, 'ES-D-RENF-100');
 
       for (const r of rebarRes.records) outEntityRecords.push(r);
       addedReasons.rebarEntities = rebarRes.records.length;
@@ -4340,8 +4365,12 @@
       ? buildSampleTextStyleRecord(existingStyles, allocHandle, doc.styleTableHandle, esTextStyleHandle, activeTextStyle)
       : null;
     const existingDimStyles = new Set(doc.dimstylesTable.map(ds => ds.name.toUpperCase()));
-    const newDimStyleRecord = ((opts.detectAndAnnotateDrops && dropInfo.detected.length > 0) || (opts.generateRebar && revStats.rebarStats))
+    const newDimStyleRecord = (opts.detectAndAnnotateDrops && dropInfo.detected.length > 0 && !isRebarOnly)
       ? buildEc100DimStyleRecord(existingDimStyles, allocHandle, doc.dimstyleTableHandle, esTextStyleHandle, activeDimStyle)
+      : null;
+    const rebarDimStyleSpec = { name: 'ES-D-RENF-100', dimasz: 100, dimexo: 120, dimdli: 500, dimexe: 80, dimtxt: 125, dimgap: 65, dimclrd: 8, dimclre: 8, dimclrt: 3, dimdec: 0 };
+    const newRebarDimStyleRecord = (opts.generateRebar && revStats.rebarStats)
+      ? buildEc100DimStyleRecord(existingDimStyles, allocHandle, doc.dimstyleTableHandle, esTextStyleHandle, rebarDimStyleSpec)
       : null;
     const layerRecords = finalLayers.map(ld => buildLayerRecord(ld, allocHandle, existingHandlesByName.get(ld.name), doc.layerTableHandle, doc.defaultPlotStyleHandle));
 
@@ -4442,13 +4471,14 @@
             } else if (tblName === 'DIMSTYLE') {
               while (i < bp.length && !(bp[i].code === 0 && bp[i].value === 'ENDTAB')) {
                 if (bp[i].code === 70 && bp[i - 1] && bp[i - 1].value === 'AcDbSymbolTable') {
-                  outPairs.push({ code: 70, raw: String(doc.dimstylesTable.length + (newDimStyleRecord ? 1 : 0)) });
+                  outPairs.push({ code: 70, raw: String(doc.dimstylesTable.length + (newDimStyleRecord ? 1 : 0) + (newRebarDimStyleRecord ? 1 : 0)) });
                 } else {
                   outPairs.push({ code: bp[i].code, raw: bp[i].raw });
                 }
                 i++;
               }
               if (newDimStyleRecord) for (const rp of newDimStyleRecord) outPairs.push(rp);
+              if (newRebarDimStyleRecord) for (const rp of newRebarDimStyleRecord) outPairs.push(rp);
               if (i < bp.length) { outPairs.push({ code: 0, raw: 'ENDTAB' }); i++; }
             } else {
               while (i < bp.length && !(bp[i].code === 0 && bp[i].value === 'ENDTAB')) {
@@ -5475,7 +5505,13 @@
           <div class="opt-item"><input type="checkbox" id="optStdText" ${o.standardizeTextStyle ? 'checked' : ''}><div><label for="optStdText">Apply Sample Text Style &amp; Heights (<code>ES-TEXT-ROMANS-1-100</code>)</label><small>Injects <code>romans.shx</code> (width 0.75) and sets 166 mm for <code>ES-BEAM-TEXT</code>, 250 mm for <code>ES-THIK</code> / <code>TEXT</code>.</small></div></div>
         </div>
 
-        <h3 style="font-size:12px;text-transform:uppercase;color:var(--warn);margin-bottom:8px;">Optional Geometry Cleanup (OFF by Default — Explicit Opt-In Only)</h3>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:8px;">
+          <h3 style="font-size:12px;text-transform:uppercase;color:var(--warn);margin:0;">Optional Geometry Cleanup (OFF by Default — Explicit Opt-In Only)</h3>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--text);cursor:pointer;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg2);">
+            <input type="checkbox" id="optCleanupAll" ${(o.remove3DFacePolys && o.dedupeHorizPolys && o.dedupeStackedMtexts && o.dedupeLoadSegments && o.removeZeroLength && o.flattenZToZero) ? 'checked' : ''}>
+            <span>Check All</span>
+          </label>
+        </div>
         <div class="opt-grid">
           <div class="opt-item destructive"><input type="checkbox" id="opt3DFaces" ${o.remove3DFacePolys ? 'checked' : ''}><div><label for="opt3DFaces">Remove 3D Vertical Side-Face Polylines (${q.poly3dFaces} found)</label><small>Removes ADAPT 3D wireframe side faces (<code>POLYLINE flags=9</code>) that collapse to lines in 2D plan.</small></div></div>
           <div class="opt-item destructive"><input type="checkbox" id="optDupHoriz" ${o.dedupeHorizPolys ? 'checked' : ''}><div><label for="optDupHoriz">Deduplicate Coincident Plan Polylines (${q.dupHorizPolys} found)</label><small>Removes stacked-story column/wall &amp; duplicate slab top outlines with identical XY footprints.</small></div></div>
@@ -5513,12 +5549,36 @@
       for (const f of state.files) f.options.slabFcMpa = val;
       renderProcess(rec);
     };
-    bind('opt3DFaces', 'remove3DFacePolys');
-    bind('optDupHoriz', 'dedupeHorizPolys');
-    bind('optDupMtext', 'dedupeStackedMtexts');
-    bind('optDupLoads', 'dedupeLoadSegments');
-    bind('optZeroLen', 'removeZeroLength');
-    bind('optFlattenZ', 'flattenZToZero');
+    const cleanupPairs = [
+      ['opt3DFaces', 'remove3DFacePolys'],
+      ['optDupHoriz', 'dedupeHorizPolys'],
+      ['optDupMtext', 'dedupeStackedMtexts'],
+      ['optDupLoads', 'dedupeLoadSegments'],
+      ['optZeroLen', 'removeZeroLength'],
+      ['optFlattenZ', 'flattenZToZero']
+    ];
+    const masterCleanup = document.getElementById('optCleanupAll');
+    const syncMasterCleanup = () => {
+      const checkedCount = cleanupPairs.filter(([, key]) => !!rec.options[key]).length;
+      masterCleanup.checked = checkedCount === cleanupPairs.length;
+      masterCleanup.indeterminate = checkedCount > 0 && checkedCount < cleanupPairs.length;
+    };
+    syncMasterCleanup();
+    masterCleanup.onchange = (ev) => {
+      const val = ev.target.checked;
+      for (const [id, key] of cleanupPairs) {
+        rec.options[key] = val;
+        const el = document.getElementById(id);
+        if (el) el.checked = val;
+      }
+      masterCleanup.indeterminate = false;
+    };
+    for (const [id, key] of cleanupPairs) {
+      document.getElementById(id).onchange = (ev) => {
+        rec.options[key] = ev.target.checked;
+        syncMasterCleanup();
+      };
+    }
 
     document.getElementById('btnRunSingle').onclick = () => { processFileRecord(rec); renderAll(); };
     document.getElementById('btnRunBatch').onclick = () => { processAllFiles(); };
@@ -5553,7 +5613,7 @@
         <div class="opt-grid" style="margin-bottom:14px;">
           <div class="opt-item"><input type="checkbox" id="optGenRebar" ${o.generateRebar ? 'checked' : ''}><div><label for="optGenRebar">Enable Reinforcement Output Layers</label><small>Adds <code>ES- RFT-TOP</code> (ACI 2, HIDDEN), <code>ES- RFT-TOP-TEXT</code> (ACI 3), <code>ES- RFT-TOP-DIM</code> (ACI 8), <code>ES-SUR OPENINGS</code> (ACI 6).</small></div></div>
           <div class="opt-item"><div style="width:100%;"><label>Top Bar Diameter &amp; Spacing (Sample default: T12-200-T)</label><div style="display:flex;gap:8px;align-items:center;margin-top:5px;"><span>T</span><input type="number" id="inpRebarDia" min="8" max="32" step="2" value="${o.rebarDia}" style="width:65px;" class="mono"><span>@</span><input type="number" id="inpRebarSpc" min="75" max="400" step="25" value="${o.rebarSpacing}" style="width:75px;" class="mono"><span>mm</span></div></div></div>
-          <div class="opt-item"><div style="width:100%;"><label>Edge/Wall Hook Leg &amp; Length Rounding</label><div style="display:flex;gap:8px;align-items:center;margin-top:5px;"><span>Hook:</span><input type="number" id="inpRebarHook" min="80" max="300" step="10" value="${o.rebarHookLeg}" style="width:68px;" class="mono"><span>mm | Round:</span><input type="number" id="inpRebarRound" min="10" max="100" step="10" value="${o.rebarRoundMm}" style="width:62px;" class="mono"><span>mm</span></div></div></div>
+          <div class="opt-item"><div style="width:100%;"><label>Edge/Wall Hook Leg &amp; Length Round-Up</label><div style="display:flex;gap:8px;align-items:center;margin-top:5px;"><span>Hook:</span><input type="number" id="inpRebarHook" min="80" max="300" step="10" value="${o.rebarHookLeg}" style="width:68px;" class="mono"><span>mm | Ceil:</span><input type="number" id="inpRebarRound" min="50" max="1000" step="50" value="${o.rebarRoundMm}" style="width:68px;" class="mono"><span>mm</span></div></div></div>
           <div class="opt-item"><input type="checkbox" id="optRftCols" ${o.rebarIncludeCols ? 'checked' : ''}><div><label for="optRftCols">Column Top Additional Bars (Both Directions)</label><small>Drop width if drop exists, else Span/6 each side; dist = col + 3&times;t each side; hooked at slab edges.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optRftOpen" ${o.rebarIncludeOpenings ? 'checked' : ''}><div><label for="optRftOpen">Opening Trimmer Bars (<code>ES-SUR OPENINGS</code>)</label><small>2 parallel bars per edge (140/215 mm offset, +1000 mm past corners) around every opening.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optRftWalls" ${o.rebarIncludeWalls ? 'checked' : ''}><div><label for="optRftWalls">Core &amp; Shear Wall Bars (Parallel + Hooked Perp)</label><small>Parallel bars (+1000 mm past ends) &amp; perpendicular hooked bars on every wall/core.</small></div></div>
@@ -5584,7 +5644,7 @@
     document.getElementById('inpRebarDia').onchange = (ev) => { rec.options.rebarDia = parseInt(ev.target.value, 10) || 12; };
     document.getElementById('inpRebarSpc').onchange = (ev) => { rec.options.rebarSpacing = parseInt(ev.target.value, 10) || 200; };
     document.getElementById('inpRebarHook').onchange = (ev) => { rec.options.rebarHookLeg = parseFloat(ev.target.value) || 140; };
-    document.getElementById('inpRebarRound').onchange = (ev) => { rec.options.rebarRoundMm = parseInt(ev.target.value, 10) || 50; };
+    document.getElementById('inpRebarRound').onchange = (ev) => { rec.options.rebarRoundMm = parseInt(ev.target.value, 10) || 500; };
     document.getElementById('btnGenRebar').onclick = () => {
       rec.options.generateRebar = true;
       processFileRecord(rec);
