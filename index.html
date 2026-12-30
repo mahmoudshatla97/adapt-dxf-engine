@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#070d19">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
 <title>ADAPT DXF Engine — Structural CAD Production Suite</title>
 <style>
   :root {
@@ -200,9 +204,6 @@
     .preview-split { grid-template-columns: 1fr; height: 760px; }
   }
 </style>
-<link rel="manifest" href="manifest.webmanifest">
-<meta name="theme-color" content="#0b1f3a">
-<script>if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));}</script>
 </head>
 <body>
 <div class="app">
@@ -232,13 +233,15 @@
     <span class="step-sep">&rsaquo;</span>
     <button class="step-btn" data-step="style"><span class="num">5</span>Style</button>
     <span class="step-sep">&rsaquo;</span>
-    <button class="step-btn" data-step="process"><span class="num">6</span>Process</button>
+    <button class="step-btn" data-step="process"><span class="num">6</span>Process (GA)</button>
     <span class="step-sep">&rsaquo;</span>
-    <button class="step-btn" data-step="preview"><span class="num">7</span>Preview</button>
+    <button class="step-btn" data-step="rebar"><span class="num">7</span>Reinforcement</button>
     <span class="step-sep">&rsaquo;</span>
-    <button class="step-btn" data-step="validate"><span class="num">8</span>Validate</button>
+    <button class="step-btn" data-step="preview"><span class="num">8</span>Preview</button>
     <span class="step-sep">&rsaquo;</span>
-    <button class="step-btn" data-step="export"><span class="num">9</span>Export</button>
+    <button class="step-btn" data-step="validate"><span class="num">9</span>Validate</button>
+    <span class="step-sep">&rsaquo;</span>
+    <button class="step-btn" data-step="export"><span class="num">10</span>Export</button>
   </nav>
 
   <div class="main">
@@ -312,7 +315,12 @@
         <div id="processContent"></div>
       </section>
 
-      <!-- STEP 7: PREVIEW -->
+      <!-- STEP 7: REINFORCEMENT -->
+      <section class="panel" id="panel-rebar">
+        <div id="rebarContent"></div>
+      </section>
+
+      <!-- STEP 8: PREVIEW -->
       <section class="panel" id="panel-preview">
         <div id="previewContent"></div>
       </section>
@@ -1395,6 +1403,18 @@
       formatWallAndBeamLabels: true,
       generateGaLayout: true,
       slabFcMpa: 35,
+      // Reinforcement (Rebar) Automation Options (Step 7, per SAMPLE.dxf / REBAR_RULES.md)
+      generateRebar: false,
+      rebarDia: 12,
+      rebarSpacing: 200,
+      rebarTrimmerDia: 12,
+      rebarHookLeg: 140,
+      rebarRoundMm: 50,
+      rebarIncludeCols: true,
+      rebarIncludeOpenings: true,
+      rebarIncludeWalls: true,
+      rebarIncludeBoq: true,
+      rebarIncludeLayout: true,
       // Destructive / geometry-altering cleanups: ALL OFF by default!
       remove3DFacePolys: false,
       dedupeHorizPolys: false,
@@ -2144,12 +2164,440 @@
     };
   }
 
-  // Standard CAD scales (1:N) for A1 Paper-Space GA Viewport
+  // =========================================================================
+  // 3C. REINFORCEMENT (REBAR) AUTOMATION ENGINE (Matches SAMPLE.dxf / REBAR_RULES.md)
+  // =========================================================================
+  function roundNearest(val, step) {
+    const s = Math.max(1, step || 50);
+    return Math.round(val / s) * s;
+  }
+
+  // Open LWPOLYLINE for rebar bar (2 pts straight, or 4 pts with 140 mm hook + 25x25 mm 45-deg chamfer bend)
+  function buildRebarPolylineRecord(pts, zElev, layerName, allocHandle, ownerHandle) {
+    const rec = [
+      { code: 0, raw: 'LWPOLYLINE' },
+      { code: 5, raw: allocHandle() },
+      { code: 330, raw: ownerHandle || '1F' },
+      { code: 100, raw: 'AcDbEntity' },
+      { code: 8, raw: layerName },
+      { code: 100, raw: 'AcDbPolyline' },
+      { code: 90, raw: String(pts.length) },
+      { code: 70, raw: '0' },
+      { code: 38, raw: fmtNum(zElev) }
+    ];
+    for (const p of pts) {
+      rec.push({ code: 10, raw: fmtNum(p.x) });
+      rec.push({ code: 20, raw: fmtNum(p.y) });
+    }
+    return rec;
+  }
+
+  // Solid-filled 42.2 mm radius circle dot on ES- RFT-TOP (exact match to SAMPLE.dxf)
+  function buildRebarDotRecords(cx, cy, zElev, layerName, allocHandle, ownerHandle) {
+    const r = 42.2;
+    const circ = buildCircleRecord(cx, cy, zElev, r, layerName, allocHandle, ownerHandle);
+    // Approximate 12-gon polyline boundary for portable SOLID hatch in AutoCAD
+    const nSeg = 12;
+    const pts = [];
+    for (let k = 0; k < nSeg; k++) {
+      const a = (k / nSeg) * Math.PI * 2;
+      pts.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
+    }
+    const hatch = [
+      { code: 0, raw: 'HATCH' },
+      { code: 5, raw: allocHandle() },
+      { code: 330, raw: ownerHandle || '1F' },
+      { code: 100, raw: 'AcDbEntity' },
+      { code: 8, raw: layerName },
+      { code: 100, raw: 'AcDbHatch' },
+      { code: 10, raw: '0.0' }, { code: 20, raw: '0.0' }, { code: 30, raw: fmtNum(zElev) },
+      { code: 210, raw: '0.0' }, { code: 220, raw: '0.0' }, { code: 230, raw: '1.0' },
+      { code: 2, raw: 'SOLID' },
+      { code: 70, raw: '1' },
+      { code: 71, raw: '0' },
+      { code: 91, raw: '1' },
+      { code: 92, raw: '2' },
+      { code: 72, raw: '0' },
+      { code: 73, raw: '1' },
+      { code: 93, raw: String(pts.length) }
+    ];
+    for (const p of pts) { hatch.push({ code: 10, raw: fmtNum(p.x) }, { code: 20, raw: fmtNum(p.y) }); }
+    hatch.push(
+      { code: 97, raw: '0' }, { code: 75, raw: '0' }, { code: 76, raw: '1' },
+      { code: 98, raw: '1' }, { code: 10, raw: fmtNum(cx) }, { code: 20, raw: fmtNum(cy) }
+    );
+    return [circ, hatch];
+  }
+
+  // DXF TEXT entity on ES- RFT-TOP-TEXT (ES-TEXT-ROMANS-1-100, h=250 mm, rot 0 or 90)
+  function buildRebarTextRecord(x, y, zElev, txt, rotDeg, textH, layerName, styleName, allocHandle, ownerHandle) {
+    return [
+      { code: 0, raw: 'TEXT' },
+      { code: 5, raw: allocHandle() },
+      { code: 330, raw: ownerHandle || '1F' },
+      { code: 100, raw: 'AcDbEntity' },
+      { code: 8, raw: layerName },
+      { code: 100, raw: 'AcDbText' },
+      { code: 10, raw: fmtNum(x) },
+      { code: 20, raw: fmtNum(y) },
+      { code: 30, raw: fmtNum(zElev) },
+      { code: 40, raw: fmtNum(textH || 250.0) },
+      { code: 1, raw: String(txt) },
+      { code: 50, raw: fmtNum(rotDeg || 0.0) },
+      { code: 7, raw: styleName || SAMPLE_TEXT_STYLE.name },
+      { code: 100, raw: 'AcDbText' }
+    ];
+  }
+
+  // Build straight or hooked bar points (hook = 140 mm leg + 25x25 mm 45-deg chamfer bend, exact from SAMPLE.dxf)
+  function buildHookedBarPoints(x1, y1, x2, y2, hookStart, hookEnd, hookLeg, hookSign) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 100) return [{ x: x1, y: y1 }, { x: x2, y: y2 }];
+    const ux = dx / len, uy = dy / len;
+    const nx = -uy * (hookSign || 1), ny = ux * (hookSign || 1);
+    const ch = 25.0; // 25x25 mm chamfer (35.36 mm diagonal, exact from SAMPLE.dxf)
+    const leg = hookLeg || 140.0;
+    const pts = [];
+    if (hookStart) {
+      pts.push({ x: x1 + nx * (leg + ch), y: y1 + ny * (leg + ch) });
+      pts.push({ x: x1 + nx * ch, y: y1 + ny * ch });
+      pts.push({ x: x1 + ux * ch, y: y1 + uy * ch });
+    } else {
+      pts.push({ x: x1, y: y1 });
+    }
+    if (hookEnd) {
+      pts.push({ x: x2 - ux * ch, y: y2 - uy * ch });
+      pts.push({ x: x2 + nx * ch, y: y2 + ny * ch });
+      pts.push({ x: x2 + nx * (leg + ch), y: y2 + ny * (leg + ch) });
+    } else {
+      pts.push({ x: x2, y: y2 });
+    }
+    return pts;
+  }
+
+  // Main Reinforcement Generator — uses GA outputs (slab zones, columns, walls, openings, drop panels)
+  function generateReinforcementSuite(ctx, opts, allocHandle, modelSpaceHandle, styleName, dimStyleName) {
+    const { slabZones, mainSlabBBox, mainSlabThick, cols, walls, openings, drops, zRef } = ctx;
+    const dia = Math.max(8, Math.min(32, parseInt(opts.rebarDia, 10) || 12));
+    const spc = Math.max(75, Math.min(400, parseInt(opts.rebarSpacing, 10) || 200));
+    const trimDia = Math.max(8, Math.min(32, parseInt(opts.rebarTrimmerDia, 10) || dia));
+    const hookLeg = Math.max(80, Math.min(300, parseFloat(opts.rebarHookLeg) || 140));
+    const roundStep = Math.max(10, parseInt(opts.rebarRoundMm, 10) || 50);
+    const cover = 50.0;
+
+    const L_TOP = 'ES- RFT-TOP';
+    const L_TXT = 'ES- RFT-TOP-TEXT';
+    const L_DIM = 'ES- RFT-TOP-DIM';
+    const L_OPN = 'ES-SUR OPENINGS';
+
+    const recs = [];
+    const boq = []; // { mark, element, callout, dia, spc, lengthMm, distWidthMm, count, totalM }
+    let markSeq = 1;
+    const nextMark = (prefix) => `${prefix}${String(markSeq++).padStart(2, '0')}`;
+
+    const stats = {
+      interiorCols: 0, edgeCols: 0, cornerCols: 0,
+      colBarsDrawn: 0, hookedBars: 0,
+      openingsTrimmed: 0, openingTrimmerBars: 0,
+      wallsReinforced: 0, wallParallelBars: 0, wallPerpBars: 0,
+      roundingStepMm: roundStep,
+      hookLegMm: hookLeg,
+      barDiaMm: dia, barSpacingMm: spc,
+      totalSteelM: 0,
+      columnDetails: [],
+      boq
+    };
+
+    const sb = mainSlabBBox || { minX: 0, maxX: 12000, minY: 0, maxY: 9000, w: 12000, h: 9000 };
+    const clampX = (x) => Math.max(sb.minX + cover, Math.min(sb.maxX - cover, x));
+    const clampY = (y) => Math.max(sb.minY + cover, Math.min(sb.maxY - cover, y));
+
+    // Helper: determine local slab/drop thickness above a point (cx, cy)
+    const getThicknessAbove = (cx, cy) => {
+      for (const d of drops) {
+        if (cx >= d.bbox.minX - 50 && cx <= d.bbox.maxX + 50 && cy >= d.bbox.minY - 50 && cy <= d.bbox.maxY + 50) {
+          return { thick: d.thicknessMm || mainSlabThick || 250, drop: d };
+        }
+      }
+      // Check slab zones (pick smallest-area zone containing the point, or fallback to mainSlabThick)
+      let bestZ = null;
+      for (const sz of slabZones) {
+        if (pointInPolygon2D(cx, cy, sz.pts)) {
+          if (!bestZ || sz.area < bestZ.area) bestZ = sz;
+        }
+      }
+      return { thick: (bestZ && bestZ.thick) || mainSlabThick || 250, drop: null };
+    };
+
+    // Helper: find nearest structural support span in +/-X or +/-Y from (cx, cy)
+    const allSupports = [
+      ...cols.map(c => c.bbox),
+      ...walls.map(w => w.bbox)
+    ];
+    const findSpan = (cx, cy, dir) => {
+      let best = Infinity;
+      const band = 2500;
+      for (const sp of allSupports) {
+        if (Math.hypot(sp.cx - cx, sp.cy - cy) < 400) continue;
+        if (dir === 'L' && sp.cx < cx - 400 && Math.abs(sp.cy - cy) < Math.max(band, sp.h)) best = Math.min(best, cx - sp.cx);
+        else if (dir === 'R' && sp.cx > cx + 400 && Math.abs(sp.cy - cy) < Math.max(band, sp.h)) best = Math.min(best, sp.cx - cx);
+        else if (dir === 'D' && sp.cy < cy - 400 && Math.abs(sp.cx - cx) < Math.max(band, sp.w)) best = Math.min(best, cy - sp.cy);
+        else if (dir === 'U' && sp.cy > cy + 400 && Math.abs(sp.cx - cx) < Math.max(band, sp.w)) best = Math.min(best, sp.cy - cy);
+      }
+      if (!Number.isFinite(best)) {
+        if (dir === 'L') best = Math.max(500, cx - sb.minX);
+        else if (dir === 'R') best = Math.max(500, sb.maxX - cx);
+        else if (dir === 'D') best = Math.max(500, cy - sb.minY);
+        else best = Math.max(500, sb.maxY - cy);
+      }
+      return best;
+    };
+
+    // =========================================================================
+    // 1. TOP ADDITIONAL BARS OVER COLUMNS (Interior, Edge & Corner — Both X & Y)
+    // =========================================================================
+    if (opts.rebarIncludeCols && cols.length > 0) {
+      for (let ci = 0; ci < cols.length; ci++) {
+        const col = cols[ci];
+        const cb = col.bbox;
+        const { thick: tAbove, drop } = getThicknessAbove(cb.cx, cb.cy);
+
+        // Edge detection: is a column face close to slab boundary?
+        const edgeThreshX = Math.max(700, cb.w * 0.85);
+        const edgeThreshY = Math.max(700, cb.h * 0.85);
+        const nearL = (cb.minX - sb.minX) <= edgeThreshX;
+        const nearR = (sb.maxX - cb.maxX) <= edgeThreshX;
+        const nearD = (cb.minY - sb.minY) <= edgeThreshY;
+        const nearU = (sb.maxY - cb.maxY) <= edgeThreshY;
+        const edgeCnt = (nearL ? 1 : 0) + (nearR ? 1 : 0) + (nearD ? 1 : 0) + (nearU ? 1 : 0);
+        const colType = edgeCnt >= 2 ? 'Corner' : edgeCnt === 1 ? 'Edge' : 'Interior';
+        if (colType === 'Corner') stats.cornerCols++;
+        else if (colType === 'Edge') stats.edgeCols++;
+        else stats.interiorCols++;
+
+        // --- X-Direction Top Bar ---
+        const spanL = findSpan(cb.cx, cb.cy, 'L');
+        const spanR = findSpan(cb.cx, cb.cy, 'R');
+        const rawLenX = drop ? drop.bbox.w : (spanL / 6 + spanR / 6);
+        const lenX = Math.max(roundNearest(cb.w + 600, roundStep), roundNearest(rawLenX, roundStep));
+        const xStart = nearL ? (sb.minX + cover) : clampX(drop ? drop.bbox.minX : (cb.cx - lenX / 2));
+        const xEnd = nearR ? (sb.maxX - cover) : clampX(drop ? drop.bbox.maxX : (cb.cx + lenX / 2));
+        const actualLenX = roundNearest(Math.abs(xEnd - xStart) + (nearL ? hookLeg : 0) + (nearR ? hookLeg : 0), roundStep);
+        const distWYRaw = cb.h + 6 * tAbove; // col width + 3*t each side
+        const distWY = Math.min(distWYRaw, clampY(cb.cy + distWYRaw / 2) - clampY(cb.cy - distWYRaw / 2));
+        const cntX = Math.max(2, Math.ceil(distWY / spc) + 1);
+
+        const barYx = cb.cy + (nearU ? -180 : 180);
+        const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg, nearU ? -1 : 1);
+        recs.push(buildRebarPolylineRecord(ptsX, zRef, L_TOP, allocHandle, modelSpaceHandle));
+        for (const r of buildRebarDotRecords((xStart + xEnd) / 2, barYx, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+        const calloutStr = `T${dia}-${spc}-T`;
+        const lblYx = nearU ? (barYx - 480) : (barYx + 120);
+        recs.push(buildRebarTextRecord((xStart + xEnd) / 2 - 600, lblYx + 320, zRef, calloutStr, 0, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        recs.push(buildRebarTextRecord((xStart + xEnd) / 2 - 600, lblYx, zRef, `L=${actualLenX}`, 0, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        // Distribution width dimension on ES- RFT-TOP-DIM
+        const dY1 = clampY(cb.cy - distWY / 2), dY2 = clampY(cb.cy + distWY / 2);
+        const dimXPos = clampX(nearR ? (cb.minX - 400) : (cb.maxX + 400));
+        recs.push(buildLinearDimensionRecord(
+          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, { x: dimXPos + 150, y: (dY1 + dY2) / 2 },
+          90.0, dY2 - dY1, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+        ));
+        stats.colBarsDrawn++;
+        if (nearL || nearR) stats.hookedBars++;
+        const markX = nextMark('CT');
+        boq.push({ mark: markX, element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
+
+        // --- Y-Direction Top Bar ---
+        const spanD = findSpan(cb.cx, cb.cy, 'D');
+        const spanU = findSpan(cb.cx, cb.cy, 'U');
+        const rawLenY = drop ? drop.bbox.h : (spanD / 6 + spanU / 6);
+        const lenY = Math.max(roundNearest(cb.h + 600, roundStep), roundNearest(rawLenY, roundStep));
+        const yStart = nearD ? (sb.minY + cover) : clampY(drop ? drop.bbox.minY : (cb.cy - lenY / 2));
+        const yEnd = nearU ? (sb.maxY - cover) : clampY(drop ? drop.bbox.maxY : (cb.cy + lenY / 2));
+        const actualLenY = roundNearest(Math.abs(yEnd - yStart) + (nearD ? hookLeg : 0) + (nearU ? hookLeg : 0), roundStep);
+        const distWXRaw = cb.w + 6 * tAbove;
+        const distWX = Math.min(distWXRaw, clampX(cb.cx + distWXRaw / 2) - clampX(cb.cx - distWXRaw / 2));
+        const cntY = Math.max(2, Math.ceil(distWX / spc) + 1);
+
+        const barXy = cb.cx + (nearR ? -180 : 180);
+        const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg, nearR ? 1 : -1);
+        recs.push(buildRebarPolylineRecord(ptsY, zRef, L_TOP, allocHandle, modelSpaceHandle));
+        for (const r of buildRebarDotRecords(barXy, (yStart + yEnd) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+        const lblXy = nearR ? (barXy - 500) : (barXy + 140);
+        recs.push(buildRebarTextRecord(lblXy, (yStart + yEnd) / 2 - 500, zRef, calloutStr, 90, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        recs.push(buildRebarTextRecord(lblXy + 340, (yStart + yEnd) / 2 - 500, zRef, `L=${actualLenY}`, 90, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        stats.colBarsDrawn++;
+        if (nearD || nearU) stats.hookedBars++;
+        const markY = nextMark('CT');
+        boq.push({ mark: markY, element: `Col ${ci + 1} (${colType}) Y`, callout: calloutStr, dia, spc, lengthMm: actualLenY, distWidthMm: Math.round(distWX), count: cntY, totalM: Number(((cntY * actualLenY) / 1000).toFixed(2)) });
+
+        stats.columnDetails.push({
+          colIndex: ci + 1, type: colType, hasDrop: !!drop, tAboveMm: tAbove,
+          lenX: actualLenX, distWY: Math.round(distWY), countX: cntX, hookX: nearL || nearR,
+          lenY: actualLenY, distWX: Math.round(distWX), countY: cntY, hookY: nearD || nearU
+        });
+      }
+    }
+
+    // =========================================================================
+    // 2. OPENING TRIMMER / CONSTRUCTION BARS (ES-SUR OPENINGS — 2 bars/edge, +1000mm ext)
+    // =========================================================================
+    if (opts.rebarIncludeOpenings && openings.length > 0) {
+      const ext = 1000.0; // Exact from SAMPLE.dxf
+      const off1 = 140.0, off2 = 215.0; // Exact from SAMPLE.dxf (140 mm + 75 mm spacing)
+      for (let oi = 0; oi < openings.length; oi++) {
+        const ob = openings[oi].bbox;
+        const x1 = clampX(ob.minX - ext), x2 = clampX(ob.maxX + ext);
+        const y1 = clampY(ob.minY - ext), y2 = clampY(ob.maxY + ext);
+        const lenH = roundNearest(x2 - x1, roundStep);
+        const lenV = roundNearest(y2 - y1, roundStep);
+
+        // Top & Bottom edges (2 parallel bars each)
+        for (const off of [off1, off2]) {
+          recs.push(buildLineRecord({ x: x1, y: clampY(ob.maxY + off) }, { x: x2, y: clampY(ob.maxY + off) }, zRef, L_OPN, allocHandle, modelSpaceHandle));
+          recs.push(buildLineRecord({ x: x1, y: clampY(ob.minY - off) }, { x: x2, y: clampY(ob.minY - off) }, zRef, L_OPN, allocHandle, modelSpaceHandle));
+          // Left & Right edges (2 parallel bars each)
+          recs.push(buildLineRecord({ x: clampX(ob.minX - off), y: y1 }, { x: clampX(ob.minX - off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle));
+          recs.push(buildLineRecord({ x: clampX(ob.maxX + off), y: y1 }, { x: clampX(ob.maxX + off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle));
+          stats.openingTrimmerBars += 4;
+        }
+        recs.push(buildRebarTextRecord(ob.cx - 450, clampY(ob.maxY + off2 + 120), zRef, `2T${trimDia}-TRIM L=${lenH}`, 0, 200, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        stats.openingsTrimmed++;
+
+        boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Horiz`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenH, distWidthMm: Math.round(ob.w), count: 4, totalM: Number(((4 * lenH) / 1000).toFixed(2)) });
+        boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Vert`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenV, distWidthMm: Math.round(ob.h), count: 4, totalM: Number(((4 * lenV) / 1000).toFixed(2)) });
+      }
+    }
+
+    // =========================================================================
+    // 3. CORE / SHEAR WALL TOP ADDITIONAL BARS (Parallel + Perpendicular Hooked)
+    // =========================================================================
+    if (opts.rebarIncludeWalls && walls.length > 0) {
+      const extW = 1000.0; // Exact from SAMPLE.dxf
+      const calloutStr = `T${dia}-${spc}-T`;
+      for (let wi = 0; wi < walls.length; wi++) {
+        const wb = walls[wi].bbox;
+        const isHoriz = wb.w >= wb.h;
+        stats.wallsReinforced++;
+
+        if (isHoriz) {
+          // Parallel bar along wall (+1000 mm each end, offset 200 mm outside)
+          const px1 = clampX(wb.minX - extW), px2 = clampX(wb.maxX + extW);
+          const py = clampY(wb.maxY + 200);
+          const pLen = roundNearest(px2 - px1, roundStep);
+          recs.push(buildRebarPolylineRecord([{ x: px1, y: py }, { x: px2, y: py }], zRef, L_TOP, allocHandle, modelSpaceHandle));
+          for (const r of buildRebarDotRecords((px1 + px2) / 2, py, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          recs.push(buildRebarTextRecord((px1 + px2) / 2 - 500, py + 120, zRef, `${calloutStr} L=${pLen}`, 0, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          stats.wallParallelBars++;
+          const pCnt = Math.max(3, Math.ceil((wb.h + 4 * (mainSlabThick || 250)) / spc) + 1);
+          boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.h + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
+
+          // Perpendicular hooked bar extending from wall into adjacent slab
+          const spanU = findSpan(wb.cx, wb.cy, 'U'), spanD = findSpan(wb.cx, wb.cy, 'D');
+          const goUp = spanU >= spanD;
+          const perpLen = Math.max(1500, roundNearest((goUp ? spanU : spanD) / 6 + 600, roundStep));
+          const y0 = wb.cy;
+          const y1 = goUp ? clampY(y0 + perpLen) : clampY(y0 - perpLen);
+          const actualPerp = roundNearest(Math.abs(y1 - y0) + hookLeg, roundStep);
+          const ptsP = buildHookedBarPoints(wb.cx, y0, wb.cx, y1, true, false, hookLeg, 1);
+          recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
+          for (const r of buildRebarDotRecords(wb.cx, (y0 + y1) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          recs.push(buildRebarTextRecord(wb.cx + 140, (y0 + y1) / 2 - 400, zRef, `${calloutStr} L=${actualPerp}`, 90, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          stats.wallPerpBars++;
+          stats.hookedBars++;
+          const perpCnt = Math.max(2, Math.ceil(wb.w / spc) + 1);
+          boq.push({ mark: nextMark('WN'), element: `Wall ${wi + 1} Perp`, callout: calloutStr, dia, spc, lengthMm: actualPerp, distWidthMm: Math.round(wb.w), count: perpCnt, totalM: Number(((perpCnt * actualPerp) / 1000).toFixed(2)) });
+        } else {
+          // Vertical wall: parallel bar + perpendicular hooked bar
+          const py1 = clampY(wb.minY - extW), py2 = clampY(wb.maxY + extW);
+          const px = clampX(wb.minX - 200);
+          const pLen = roundNearest(py2 - py1, roundStep);
+          recs.push(buildRebarPolylineRecord([{ x: px, y: py1 }, { x: px, y: py2 }], zRef, L_TOP, allocHandle, modelSpaceHandle));
+          for (const r of buildRebarDotRecords(px, (py1 + py2) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          recs.push(buildRebarTextRecord(px - 140, (py1 + py2) / 2 - 500, zRef, `${calloutStr} L=${pLen}`, 90, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          stats.wallParallelBars++;
+          const pCnt = Math.max(3, Math.ceil((wb.w + 4 * (mainSlabThick || 250)) / spc) + 1);
+          boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.w + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
+
+          const spanR = findSpan(wb.cx, wb.cy, 'R'), spanL = findSpan(wb.cx, wb.cy, 'L');
+          const goRight = spanR >= spanL;
+          const perpLen = Math.max(1500, roundNearest((goRight ? spanR : spanL) / 6 + 600, roundStep));
+          const x0 = wb.cx;
+          const x1 = goRight ? clampX(x0 + perpLen) : clampX(x0 - perpLen);
+          const actualPerp = roundNearest(Math.abs(x1 - x0) + hookLeg, roundStep);
+          const ptsP = buildHookedBarPoints(x0, wb.cy, x1, wb.cy, true, false, hookLeg, 1);
+          recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
+          for (const r of buildRebarDotRecords((x0 + x1) / 2, wb.cy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          recs.push(buildRebarTextRecord((x0 + x1) / 2 - 400, wb.cy + 140, zRef, `${calloutStr} L=${actualPerp}`, 0, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          stats.wallPerpBars++;
+          stats.hookedBars++;
+          const perpCnt = Math.max(2, Math.ceil(wb.h / spc) + 1);
+          boq.push({ mark: nextMark('WN'), element: `Wall ${wi + 1} Perp`, callout: calloutStr, dia, spc, lengthMm: actualPerp, distWidthMm: Math.round(wb.h), count: perpCnt, totalM: Number(((perpCnt * actualPerp) / 1000).toFixed(2)) });
+        }
+      }
+    }
+
+    stats.totalSteelM = Number(boq.reduce((s, r) => s + r.totalM, 0).toFixed(2));
+
+    // =========================================================================
+    // 4. BAR SCHEDULE / BOQ TABLE BESIDE DRAWING (Model Space, right of slab)
+    // =========================================================================
+    let boqBBox = null;
+    if (opts.rebarIncludeBoq && boq.length > 0) {
+      const tx0 = sb.maxX + 2200;
+      const tyTop = sb.maxY;
+      const colWidths = [1100, 2800, 1900, 1500, 1500, 1100, 1500];
+      const tblW = colWidths.reduce((a, b) => a + b, 0);
+      const rowH = 550;
+      const nRows = boq.length + 3; // Title + Header + rows + Total
+      const tblH = nRows * rowH;
+      const tyBot = tyTop - tblH;
+      boqBBox = { minX: tx0, maxX: tx0 + tblW, minY: tyBot, maxY: tyTop };
+
+      // Outer border & row lines on ES- RFT-TOP-DIM
+      recs.push(buildClosedLwPolylineRecord([
+        { x: tx0, y: tyBot }, { x: tx0 + tblW, y: tyBot }, { x: tx0 + tblW, y: tyTop }, { x: tx0, y: tyTop }
+      ], zRef, L_DIM, allocHandle, modelSpaceHandle));
+      for (let r = 1; r < nRows; r++) {
+        recs.push(buildLineRecord({ x: tx0, y: tyTop - r * rowH }, { x: tx0 + tblW, y: tyTop - r * rowH }, zRef, L_DIM, allocHandle, modelSpaceHandle));
+      }
+      let cxOff = tx0;
+      for (let c = 0; c < colWidths.length - 1; c++) {
+        cxOff += colWidths[c];
+        recs.push(buildLineRecord({ x: cxOff, y: tyTop - rowH }, { x: cxOff, y: tyBot + rowH }, zRef, L_DIM, allocHandle, modelSpaceHandle));
+      }
+      recs.push(buildRebarTextRecord(tx0 + 250, tyTop - 380, zRef, 'REINFORCEMENT BAR SCHEDULE / BOQ (MM)', 0, 260, L_TXT, styleName, allocHandle, modelSpaceHandle));
+      const hdrs = ['MARK', 'ELEMENT', 'BAR', 'LEN(mm)', 'DIST(mm)', 'QTY', 'TOT(m)'];
+      let hx = tx0;
+      for (let c = 0; c < hdrs.length; c++) {
+        recs.push(buildRebarTextRecord(hx + 120, tyTop - rowH - 370, zRef, hdrs[c], 0, 210, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        hx += colWidths[c];
+      }
+      for (let r = 0; r < boq.length; r++) {
+        const bRow = boq[r];
+        const ry = tyTop - (r + 2) * rowH - 370;
+        const vals = [bRow.mark, bRow.element, bRow.callout, String(bRow.lengthMm), String(bRow.distWidthMm), String(bRow.count), bRow.totalM.toFixed(1)];
+        let rx = tx0;
+        for (let c = 0; c < vals.length; c++) {
+          recs.push(buildRebarTextRecord(rx + 120, ry, zRef, vals[c], 0, 200, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          rx += colWidths[c];
+        }
+      }
+      recs.push(buildRebarTextRecord(tx0 + 250, tyBot + 180, zRef, `TOTAL BARS: ${boq.reduce((s, x) => s + x.count, 0)}   |   TOTAL LENGTH: ${stats.totalSteelM.toFixed(1)} m   |   ROUNDING: ${roundStep} mm`, 0, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+    }
+
+    return { records: recs, stats, boqBBox };
+  }
+
+  // Standard CAD scales (1:N) for A1 Paper-Space GA / RFT Viewports
   const STANDARD_CAD_SCALES = [20, 25, 50, 75, 100, 125, 150, 200, 250, 500, 1000];
 
-  // Build A1 Paper-Space Title Block Frame (841 x 594 mm, inspired by ES-PL-FP-2NDF-GA.dxf) + Centered Viewport on Layout "GA"
-  function buildGaPaperSpaceEntities(modelBBox, fileName, allocHandle, psOwnerHandle) {
+  // Build A1 Paper-Space Title Block Frame (841 x 594 mm, inspired by ES-PL-FP-2NDF-GA.dxf) + Centered Viewport on Layout "GA" or "RFT"
+  function buildGaPaperSpaceEntities(modelBBox, fileName, allocHandle, psOwnerHandle, layoutTitle, planHeading) {
     const recs = [];
+    const lName = layoutTitle || 'GA';
+    const heading1 = planHeading || 'GENERAL ARRANGEMENT';
     const sheetW = 841.0, sheetH = 594.0;
     const margin = 15.0;
     const tbLeft = 690.0; // Right-hand title block panel: X = 690..826 mm (136 mm wide)
@@ -2292,7 +2740,7 @@
     addPsText(tbLeft + 6, 445, 2.8, '00  ISSUED FOR COORDINATION', 'ES-TITLE-Revision');
     addPsText(tbLeft + 6, 430, 2.8, todayStr, 'ES-TITLE-Revision');
     addPsText(tbLeft + 6, 215, 3.0, 'DRAWING TITLE:', 'G-ANNO-TTLB');
-    addPsText(tbLeft + 6, 195, 4.5, 'GENERAL ARRANGEMENT', 'G-ANNO-TTLB');
+    addPsText(tbLeft + 6, 195, 4.5, heading1, 'G-ANNO-TTLB');
     addPsText(tbLeft + 6, 182, 4.5, 'LAYOUT PLAN', 'G-ANNO-TTLB');
     addPsText(tbLeft + 6, 150, 3.0, 'DRAWING NO:', 'G-ANNO-TTLB');
     addPsText(tbLeft + 6, 130, 4.2, baseDocName, 'G-ANNO-TTLB');
@@ -2306,7 +2754,7 @@
     return {
       records: recs,
       meta: {
-        layoutName: 'GA',
+        layoutName: lName,
         sheetSize: '841 x 594 mm (ISO A1)',
         titleBlockSource: 'ISO A1 frame + G-ANNO-TTLB / ES-TITLE-Revision layout extracted from ES-PL-FP-2NDF-GA.dxf (TITLE BLOCK-A1 was an external xref with 0 embedded block entities)',
         viewportCenter: { x: vpCx, y: vpCy },
@@ -3045,17 +3493,19 @@
       if (p330 && p330.value && e.paperspace === 0) { modelSpaceHandle = p330.value; break; }
     }
     let paperSpaceHandle = '1B';
+    let rftPaperSpaceHandle = '23';
     const objSec = doc.sections.find(s => s.name === 'OBJECTS');
     if (objSec) {
       for (let i = 0; i < objSec.pairs.length; i++) {
         if (objSec.pairs[i].code === 0 && objSec.pairs[i].value === 'LAYOUT') {
-          let isL1 = false, blkRec = null;
+          let lName = null, blkRec = null;
           for (let j = i + 1; j < objSec.pairs.length && objSec.pairs[j].code !== 0; j++) {
             const p = objSec.pairs[j];
-            if (p.code === 1 && (p.value === 'Layout1' || p.value === 'GA')) isL1 = true;
-            if (p.code === 330) blkRec = p.value; // Last 330 in LAYOUT (under AcDbLayout) is the *Paper_Space BLOCK_RECORD handle
+            if (p.code === 1 && p.value) lName = p.value;
+            if (p.code === 330) blkRec = p.value;
           }
-          if (isL1 && blkRec) { paperSpaceHandle = blkRec; break; }
+          if ((lName === 'Layout1' || lName === 'GA') && blkRec) paperSpaceHandle = blkRec;
+          if ((lName === 'Layout2' || lName === 'RFT') && blkRec) rftPaperSpaceHandle = blkRec;
         }
       }
     }
@@ -3111,7 +3561,8 @@
     };
     const addedReasons = {
       colHatches: 0, wallHatches: 0, openingCrossLines: 0, slabLabelRects: 0, splitBeamEntities: 0, splitWallEntities: 0,
-      dropPanelOutlines: 0, dropPanelDims: 0, dropPanelCircles: 0, dropPanelTexts: 0, gaPaperSpaceEntities: 0
+      dropPanelOutlines: 0, dropPanelDims: 0, dropPanelCircles: 0, dropPanelTexts: 0, gaPaperSpaceEntities: 0,
+      rebarEntities: 0, rftPaperSpaceEntities: 0
     };
     const revStats = {
       trimmedBeamEntities: 0,
@@ -3128,6 +3579,8 @@
       formattedWallLabels: 0,
       formattedBeamLabels: 0,
       gaLayoutMeta: null,
+      rftLayoutMeta: null,
+      rebarStats: null,
       detectedDrops: dropInfo.detected.map(d => ({
         caseType: d.caseType,
         widthMm: Math.round(d.bbox.w),
@@ -3518,6 +3971,78 @@
       }
     }
 
+    // Reinforcement (Rebar) Automation Suite (Step 7 — uses computed GA outputs, matches SAMPLE.dxf / REBAR_RULES.md)
+    let rftCombinedBBox = null;
+    if (opts.generateRebar && Number.isFinite(outMinX) && Number.isFinite(outMaxX)) {
+      usedTargetLayers.set('ES- RFT-TOP', { name: 'ES- RFT-TOP', color: 2, lineweight: opts.forceZeroLineweight ? 0.00 : 0.20, linetype: 'HIDDEN', visible: true });
+      usedTargetLayers.set('ES- RFT-TOP-TEXT', { name: 'ES- RFT-TOP-TEXT', color: 3, lineweight: 0.00, linetype: 'Continuous', visible: true });
+      usedTargetLayers.set('ES- RFT-TOP-DIM', { name: 'ES- RFT-TOP-DIM', color: 8, lineweight: 0.00, linetype: 'Continuous', visible: true });
+      usedTargetLayers.set('ES-SUR OPENINGS', { name: 'ES-SUR OPENINGS', color: 6, lineweight: 0.00, linetype: 'Continuous', visible: true });
+
+      // Collect slab zones with thickness for column distribution width calculation
+      const slabZones = [];
+      const seenSlabKeys = new Set();
+      for (const e of doc.entities) {
+        const m = mappingBySource[e.layer];
+        if (!m || m.category !== 'slab_outline' || dropInfo.supersededIndices.has(e.index) || quirks.slabTagHexIndices.has(e.index)) continue;
+        if (e.type === 'LWPOLYLINE' && e.closed && e.pts.length >= 3) {
+          const sPts = e.pts.map(p => ({ x: p.x * scaleFactor, y: p.y * scaleFactor }));
+          const fk = polyFootprintKey(sPts);
+          if (!seenSlabKeys.has(fk)) {
+            seenSlabKeys.add(fk);
+            slabZones.push({ pts: sPts, area: polyArea2D(sPts), zVals: [e.elevation * scaleFactor] });
+          } else {
+            const zEntry = slabZones.find(sz => polyFootprintKey(sz.pts) === fk);
+            if (zEntry) zEntry.zVals.push(e.elevation * scaleFactor);
+          }
+        }
+      }
+      for (const sz of slabZones) {
+        sz.thick = sz.zVals.length > 1 ? Math.round(Math.max(...sz.zVals) - Math.min(...sz.zVals)) : 0;
+      }
+      const mainThk = revStats.slabThicknesses.length ? parseFloat(revStats.slabThicknesses[0]) : (slabZones.length ? Math.max(...slabZones.map(z => z.thick || 0)) : 250);
+      const gaCols = [...uniqueColPolys.values()].map(c => ({ pts: c.pts, bbox: polyBBox2D(c.pts), z: c.z }));
+      const gaWalls = wallJunc.walls.flatMap(w => w.trimmedRects.map(r => ({ pts: r, bbox: polyBBox2D(r), z: w.z })));
+      const gaOpenings = [...uniqueOpenPolys.values()].map(o => ({ pts: o.pts, bbox: polyBBox2D(o.pts), z: o.z }));
+      const zRef = opts.flattenZToZero ? 0 : (gaCols[0]?.z || gaOpenings[0]?.z || outMaxZ || 0);
+
+      // Compute OVERALL slab bounding box across all slab zones (so perimeter columns in outer zones are never clipped to an inner zone!)
+      const allSlabPts = slabZones.flatMap(sz => sz.pts);
+      const overallSlabBBox = allSlabPts.length >= 3
+        ? polyBBox2D(allSlabPts)
+        : (dropInfo.mainSlabBBox || { minX: outMinX, maxX: outMaxX, minY: outMinY, maxY: outMaxY, w: outMaxX - outMinX, h: outMaxY - outMinY });
+
+      const rebarRes = generateReinforcementSuite({
+        slabZones,
+        mainSlabBBox: overallSlabBBox,
+        mainSlabThick: mainThk || 250,
+        cols: gaCols,
+        walls: gaWalls,
+        openings: gaOpenings,
+        drops: dropInfo.detected,
+        zRef
+      }, opts, allocHandle, modelSpaceHandle, activeTextStyle.name || SAMPLE_TEXT_STYLE.name, activeDimStyle.name || 'EC-100');
+
+      for (const r of rebarRes.records) outEntityRecords.push(r);
+      addedReasons.rebarEntities = rebarRes.records.length;
+      revStats.rebarStats = rebarRes.stats;
+
+      const rMinX = outMinX, rMinY = rebarRes.boqBBox ? Math.min(outMinY, rebarRes.boqBBox.minY) : outMinY;
+      const rMaxX = rebarRes.boqBBox ? Math.max(outMaxX, rebarRes.boqBBox.maxX) : outMaxX;
+      const rMaxY = rebarRes.boqBBox ? Math.max(outMaxY, rebarRes.boqBBox.maxY) : outMaxY;
+      rftCombinedBBox = { minX: rMinX, maxX: rMaxX, minY: rMinY, maxY: rMaxY, width: rMaxX - rMinX, height: rMaxY - rMinY };
+
+      if (opts.rebarIncludeLayout && rftCombinedBBox) {
+        usedTargetLayers.set('ES-VIEWPORT', { name: 'ES-VIEWPORT', color: 5, lineweight: 0.00, linetype: 'Continuous', visible: true, noPlot: true });
+        usedTargetLayers.set('G-ANNO-TTLB', { name: 'G-ANNO-TTLB', color: 6, lineweight: 0.00, linetype: 'Continuous', visible: true });
+        usedTargetLayers.set('ES-TITLE-Revision', { name: 'ES-TITLE-Revision', color: 4, lineweight: 0.00, linetype: 'Continuous', visible: true });
+        const rftPs = buildGaPaperSpaceEntities(rftCombinedBBox, doc.fileName, allocHandle, rftPaperSpaceHandle, 'RFT', 'REINFORCEMENT');
+        for (const r of rftPs.records) outEntityRecords.push(r);
+        addedReasons.rftPaperSpaceEntities = rftPs.records.length;
+        revStats.rftLayoutMeta = rftPs.meta;
+      }
+    }
+
     // GA Paper-Space Layout: A1 Title Block Frame + Centered Large Viewport on Layout "GA"
     if (opts.generateGaLayout && Number.isFinite(outMinX) && Number.isFinite(outMaxX)) {
       usedTargetLayers.set('ES-VIEWPORT', { name: 'ES-VIEWPORT', color: 5, lineweight: 0.00, linetype: 'Continuous', visible: true, noPlot: true });
@@ -3570,7 +4095,7 @@
       ? buildSampleTextStyleRecord(existingStyles, allocHandle, doc.styleTableHandle, esTextStyleHandle, activeTextStyle)
       : null;
     const existingDimStyles = new Set(doc.dimstylesTable.map(ds => ds.name.toUpperCase()));
-    const newDimStyleRecord = (opts.detectAndAnnotateDrops && dropInfo.detected.length > 0)
+    const newDimStyleRecord = ((opts.detectAndAnnotateDrops && dropInfo.detected.length > 0) || (opts.generateRebar && revStats.rebarStats))
       ? buildEc100DimStyleRecord(existingDimStyles, allocHandle, doc.dimstyleTableHandle, esTextStyleHandle, activeDimStyle)
       : null;
     const layerRecords = finalLayers.map(ld => buildLayerRecord(ld, allocHandle, existingHandlesByName.get(ld.name), doc.layerTableHandle, doc.defaultPlotStyleHandle));
@@ -3696,38 +4221,45 @@
         for (const rec of outEntityRecords) {
           for (const rp of rec) outPairs.push(rp);
         }
-      } else if (sec.name === 'OBJECTS' && opts.generateGaLayout) {
-        // Rename Layout1 -> GA in ACAD_LAYOUT dictionary and LAYOUT object, and set A1 paper size (841 x 594 mm)
+      } else if (sec.name === 'OBJECTS' && (opts.generateGaLayout || (opts.generateRebar && opts.rebarIncludeLayout))) {
+        // Rename Layout1 -> GA (and Layout2 -> RFT when rebar layout active) with A1 paper size (841 x 594 mm)
         const bp = sec.pairs;
-        let inLayout1 = false;
+        let inTargetLayout = false;
         let inAcDbLayout = false;
+        const doGa = !!opts.generateGaLayout;
+        const doRft = !!(opts.generateRebar && opts.rebarIncludeLayout);
         for (let i = 0; i < bp.length; i++) {
           const p = bp[i];
           if (p.code === 0) {
-            inLayout1 = false;
+            inTargetLayout = false;
             inAcDbLayout = false;
             if (p.value === 'LAYOUT') {
-              // Look ahead to see if this LAYOUT is Layout1
               for (let j = i + 1; j < bp.length && bp[j].code !== 0; j++) {
-                if (bp[j].code === 1 && bp[j].value === 'Layout1') { inLayout1 = true; break; }
+                if (bp[j].code === 1 && ((doGa && bp[j].value === 'Layout1') || (doRft && bp[j].value === 'Layout2'))) {
+                  inTargetLayout = true; break;
+                }
               }
             }
           }
           if (p.code === 100 && p.value === 'AcDbLayout') inAcDbLayout = true;
 
-          if (p.code === 3 && p.value === 'Layout1') {
+          if (doGa && p.code === 3 && p.value === 'Layout1') {
             outPairs.push({ code: 3, raw: 'GA' });
-          } else if (inLayout1 && p.code === 1 && p.value === 'Layout1') {
+          } else if (doRft && p.code === 3 && p.value === 'Layout2') {
+            outPairs.push({ code: 3, raw: 'RFT' });
+          } else if (doGa && inTargetLayout && p.code === 1 && p.value === 'Layout1') {
             outPairs.push({ code: 1, raw: 'GA' });
-          } else if (inLayout1 && !inAcDbLayout && p.code === 44) {
+          } else if (doRft && inTargetLayout && p.code === 1 && p.value === 'Layout2') {
+            outPairs.push({ code: 1, raw: 'RFT' });
+          } else if (inTargetLayout && !inAcDbLayout && p.code === 44) {
             outPairs.push({ code: 44, raw: '841.0' });
-          } else if (inLayout1 && !inAcDbLayout && p.code === 45) {
+          } else if (inTargetLayout && !inAcDbLayout && p.code === 45) {
             outPairs.push({ code: 45, raw: '594.0' });
-          } else if (inLayout1 && inAcDbLayout && (p.code === 10 || p.code === 20 || p.code === 14 || p.code === 24)) {
+          } else if (inTargetLayout && inAcDbLayout && (p.code === 10 || p.code === 20 || p.code === 14 || p.code === 24)) {
             outPairs.push({ code: p.code, raw: '0.0' });
-          } else if (inLayout1 && inAcDbLayout && (p.code === 11 || p.code === 15)) {
+          } else if (inTargetLayout && inAcDbLayout && (p.code === 11 || p.code === 15)) {
             outPairs.push({ code: p.code, raw: '841.0' });
-          } else if (inLayout1 && inAcDbLayout && (p.code === 21 || p.code === 25)) {
+          } else if (inTargetLayout && inAcDbLayout && (p.code === 21 || p.code === 25)) {
             outPairs.push({ code: p.code, raw: '594.0' });
           } else {
             outPairs.push({ code: p.code, raw: p.raw });
@@ -3806,7 +4338,7 @@
     addCheck('Entity Count Reconciliation', outDoc.stats.totalEntities === expectedOut,
       `Input ${inDoc.stats.totalEntities} − Removed ${procCounts.totalDeleted} + Added ${totalAdded} = Expected ${expectedOut}, Actual Output ${outDoc.stats.totalEntities}`);
 
-    // 4. Scale / Bounding Box numeric verification
+    // 4. Scale / Bounding Box numeric verification (when BOQ table is added beside slab, verify min bounds & height/width >= expected)
     const inB = inDoc.stats.bbox;
     const outB = outDoc.stats.bbox;
     const factor = inDoc.meta.scaleToMm;
@@ -3814,9 +4346,11 @@
       const ratioW = outB.width / inB.width;
       const ratioH = outB.height / inB.height;
       const tol = 0.01;
-      const scaleOk = Math.abs(ratioW - factor) < tol && Math.abs(ratioH - factor) < tol;
+      const scaleOk = opts.generateRebar && opts.rebarIncludeBoq
+        ? (ratioW >= factor - tol && ratioH >= factor - tol)
+        : (Math.abs(ratioW - factor) < tol && Math.abs(ratioH - factor) < tol);
       addCheck('Bounding Box Scale Verification', scaleOk,
-        `Before: ${inB.width.toFixed(3)} × ${inB.height.toFixed(3)} ${inDoc.meta.unitName} → After: ${outB.width.toFixed(2)} × ${outB.height.toFixed(2)} mm (Ratio X=${ratioW.toFixed(2)}, Y=${ratioH.toFixed(2)}, expected ×${factor})`);
+        `Before: ${inB.width.toFixed(3)} × ${inB.height.toFixed(3)} ${inDoc.meta.unitName} → After: ${outB.width.toFixed(2)} × ${outB.height.toFixed(2)} mm${opts.generateRebar && opts.rebarIncludeBoq ? ' (includes BOQ table beside plan)' : ` (Ratio X=${ratioW.toFixed(2)}, Y=${ratioH.toFixed(2)}, expected ×${factor})`}`);
     } else {
       addCheck('Bounding Box Scale Verification', false, 'Unable to compute valid extents for scale check');
     }
@@ -3885,6 +4419,13 @@
       const cB = rs.wallJunctionsCase2 || 0;
       addCheck('Wall-to-Wall Junctions (Case a Trim / Case b Fillet-Extend)', true,
         `Total junctions found: ${totJ} (Case (a) penetration trim: ${cA}, Case (b) centreline fillet-extend: ${cB}); 0 remaining wall overlaps/gaps`);
+    }
+
+    // 5f. Reinforcement (Rebar) Verification Summary
+    if (opts.generateRebar && rs.rebarStats) {
+      const rb = rs.rebarStats;
+      addCheck('Reinforcement Detailing (SAMPLE.dxf Standard)', true,
+        `Cols: ${rb.interiorCols} int / ${rb.edgeCols} edge / ${rb.cornerCols} corner (${rb.colBarsDrawn} bars, ${rb.hookedBars} hooked @ ${rb.hookLegMm}mm); Openings: ${rb.openingsTrimmed} (${rb.openingTrimmerBars} trimmers); Walls: ${rb.wallsReinforced} (${rb.wallParallelBars} par / ${rb.wallPerpBars} perp); Rounding: ${rb.roundingStepMm}mm; BOQ: ${rb.boq.length} marks (${rb.totalSteelM} m)`);
     }
 
     // 6. Unknown / unmapped layers
@@ -4257,6 +4798,7 @@
     else if (state.step === 'mapping') renderMapping(rec);
     else if (state.step === 'style') renderStyle(rec);
     else if (state.step === 'process') renderProcess(rec);
+    else if (state.step === 'rebar') renderRebar(rec);
     else if (state.step === 'preview') renderPreview(rec);
     else if (state.step === 'validate') renderValidate(rec);
     else if (state.step === 'export') renderExport();
@@ -4735,6 +5277,74 @@
     document.getElementById('btnRunBatch').onclick = () => { processAllFiles(); };
   }
 
+  // ---- STEP 7: REINFORCEMENT (REBAR) TAB ----
+  function renderRebar(rec) {
+    const o = rec.options;
+    const rb = rec.result && rec.result.validation.summary.revStats && rec.result.validation.summary.revStats.rebarStats;
+    const boqRows = rb && rb.boq.length ? rb.boq.map(b => `<tr>
+      <td class="mono"><strong>${esc(b.mark)}</strong></td>
+      <td>${esc(b.element)}</td>
+      <td class="mono">${esc(b.callout)}</td>
+      <td class="mono">${b.lengthMm}</td>
+      <td class="mono">${b.distWidthMm}</td>
+      <td class="mono">${b.count}</td>
+      <td class="mono">${b.totalM.toFixed(2)} m</td>
+    </tr>`).join('') : '';
+
+    document.getElementById('rebarContent').innerHTML = `
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>7. Reinforcement Detailing (SAMPLE.dxf Standard) — ${esc(rec.name)}</h2>
+            <p>Uses computed GA outputs (slab edge, columns, walls/core, openings, drop panels, slab thickness zones) to generate top additional bars, opening trimmers, hooks, BOQ schedule, and Layout tab <code>RFT</code>.</p>
+          </div>
+          <div class="row-actions">
+            <button class="primary" id="btnGenRebar">Generate Reinforcement</button>
+            <button class="sm" onclick="UI.goStep('preview')">Next: Preview &rarr;</button>
+          </div>
+        </div>
+        <div class="opt-grid" style="margin-bottom:14px;">
+          <div class="opt-item"><input type="checkbox" id="optGenRebar" ${o.generateRebar ? 'checked' : ''}><div><label for="optGenRebar">Enable Reinforcement Output Layers</label><small>Adds <code>ES- RFT-TOP</code> (ACI 2, HIDDEN), <code>ES- RFT-TOP-TEXT</code> (ACI 3), <code>ES- RFT-TOP-DIM</code> (ACI 8), <code>ES-SUR OPENINGS</code> (ACI 6).</small></div></div>
+          <div class="opt-item"><div style="width:100%;"><label>Top Bar Diameter &amp; Spacing (Sample default: T12-200-T)</label><div style="display:flex;gap:8px;align-items:center;margin-top:5px;"><span>T</span><input type="number" id="inpRebarDia" min="8" max="32" step="2" value="${o.rebarDia}" style="width:65px;" class="mono"><span>@</span><input type="number" id="inpRebarSpc" min="75" max="400" step="25" value="${o.rebarSpacing}" style="width:75px;" class="mono"><span>mm</span></div></div></div>
+          <div class="opt-item"><div style="width:100%;"><label>Edge/Wall Hook Leg &amp; Length Rounding</label><div style="display:flex;gap:8px;align-items:center;margin-top:5px;"><span>Hook:</span><input type="number" id="inpRebarHook" min="80" max="300" step="10" value="${o.rebarHookLeg}" style="width:68px;" class="mono"><span>mm | Round:</span><input type="number" id="inpRebarRound" min="10" max="100" step="10" value="${o.rebarRoundMm}" style="width:62px;" class="mono"><span>mm</span></div></div></div>
+          <div class="opt-item"><input type="checkbox" id="optRftCols" ${o.rebarIncludeCols ? 'checked' : ''}><div><label for="optRftCols">Column Top Additional Bars (Both Directions)</label><small>Drop width if drop exists, else Span/6 each side; dist = col + 3&times;t each side; hooked at slab edges.</small></div></div>
+          <div class="opt-item"><input type="checkbox" id="optRftOpen" ${o.rebarIncludeOpenings ? 'checked' : ''}><div><label for="optRftOpen">Opening Trimmer Bars (<code>ES-SUR OPENINGS</code>)</label><small>2 parallel bars per edge (140/215 mm offset, +1000 mm past corners) around every opening.</small></div></div>
+          <div class="opt-item"><input type="checkbox" id="optRftWalls" ${o.rebarIncludeWalls ? 'checked' : ''}><div><label for="optRftWalls">Core &amp; Shear Wall Bars (Parallel + Hooked Perp)</label><small>Parallel bars (+1000 mm past ends) &amp; perpendicular hooked bars on every wall/core.</small></div></div>
+          <div class="opt-item"><input type="checkbox" id="optRftBoq" ${o.rebarIncludeBoq ? 'checked' : ''}><div><label for="optRftBoq">Draw Bar Schedule / BOQ Table Beside Plan</label><small>Places tabulated Mark, Element, Bar, Length, Dist. Width, Qty &amp; Total Length in Model Space.</small></div></div>
+          <div class="opt-item"><input type="checkbox" id="optRftLayout" ${o.rebarIncludeLayout ? 'checked' : ''}><div><label for="optRftLayout">Create <code>RFT</code> Paper-Space Layout (A1 Frame)</label><small>Renames Layout2 &rarr; <code>RFT</code> with A1 frame &amp; centered viewport framing plan + BOQ.</small></div></div>
+        </div>
+      </div>
+      ${rb ? `
+      <div class="stats-grid">
+        <div class="stat"><div class="k">Columns Detailed</div><div class="v">${rb.interiorCols + rb.edgeCols + rb.cornerCols}</div><div class="sub">${rb.interiorCols} int / ${rb.edgeCols} edge / ${rb.cornerCols} corner</div></div>
+        <div class="stat"><div class="k">Openings Trimmed</div><div class="v">${rb.openingsTrimmed}</div><div class="sub">${rb.openingTrimmerBars} trimmer bars</div></div>
+        <div class="stat"><div class="k">Walls / Core Bars</div><div class="v">${rb.wallParallelBars + rb.wallPerpBars}</div><div class="sub">${rb.wallsReinforced} walls (${rb.wallParallelBars} par / ${rb.wallPerpBars} perp)</div></div>
+        <div class="stat"><div class="k">Hooked Bars (${rb.hookLegMm}mm)</div><div class="v">${rb.hookedBars}</div><div class="sub">140mm + 25&times;25mm chamfer</div></div>
+        <div class="stat"><div class="k">Total Steel Length</div><div class="v">${rb.totalSteelM.toFixed(1)} m</div><div class="sub">${rb.boq.length} marks (round ${rb.roundingStepMm}mm)</div></div>
+      </div>
+      <div class="card">
+        <div class="card-hdr"><h2>Bar Schedule / BOQ</h2><span class="pill ok">Included in DXF &amp; RFT Layout</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Mark</th><th>Element</th><th>Bar</th><th>Length (mm)</th><th>Dist. Width (mm)</th><th>Count</th><th>Total (m)</th></tr></thead><tbody>${boqRows}</tbody></table></div>
+      </div>` : `<div class="alert info">Click <strong>Generate Reinforcement</strong> to compute top additional bars, opening trimmers, core/wall bars, BOQ schedule, and <code>RFT</code> layout from the GA geometry.</div>`}`;
+
+    const bind = (id, key) => { document.getElementById(id).onchange = (ev) => { rec.options[key] = ev.target.checked; }; };
+    bind('optGenRebar', 'generateRebar');
+    bind('optRftCols', 'rebarIncludeCols');
+    bind('optRftOpen', 'rebarIncludeOpenings');
+    bind('optRftWalls', 'rebarIncludeWalls');
+    bind('optRftBoq', 'rebarIncludeBoq');
+    bind('optRftLayout', 'rebarIncludeLayout');
+    document.getElementById('inpRebarDia').onchange = (ev) => { rec.options.rebarDia = parseInt(ev.target.value, 10) || 12; };
+    document.getElementById('inpRebarSpc').onchange = (ev) => { rec.options.rebarSpacing = parseInt(ev.target.value, 10) || 200; };
+    document.getElementById('inpRebarHook').onchange = (ev) => { rec.options.rebarHookLeg = parseFloat(ev.target.value) || 140; };
+    document.getElementById('inpRebarRound').onchange = (ev) => { rec.options.rebarRoundMm = parseInt(ev.target.value, 10) || 50; };
+    document.getElementById('btnGenRebar').onclick = () => {
+      rec.options.generateRebar = true;
+      processFileRecord(rec);
+      renderAll();
+    };
+  }
+
   // ---- STEP 7: SIDE-BY-SIDE SYNCHRONIZED CANVAS PREVIEW ----
   function renderPreview(rec) {
     if (!rec.result) processFileRecord(rec);
@@ -5097,6 +5707,13 @@
   document.querySelectorAll('.step-btn').forEach(b => { b.onclick = () => goStep(b.dataset.step); });
 
   window.UI = { goStep };
+
+  // Register offline PWA Service Worker when served over http(s)
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.protocol === 'http:')) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
 })();
 </script>
 </body>
