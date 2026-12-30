@@ -2302,13 +2302,14 @@
     const stats = {
       interiorCols: 0, edgeCols: 0, cornerCols: 0,
       colBarsDrawn: 0, hookedBars: 0,
-      openingsTrimmed: 0, openingTrimmerBars: 0, openingBeamSidesSkipped: 0, openingSlabSidesTrimmed: 0,
+      openingsTrimmed: 0, openingTrimmerBars: 0,
+      openingBeamSidesSkipped: 0, openingWallSidesSkipped: 0, openingSlabSidesTrimmed: 0,
       wallsReinforced: 0, wallParallelBars: 0, wallPerpBars: 0,
       leadersDrawn: 0, labelBoxes: [],
       roundingStepMm: roundStep,
       hookLegMm: hookLeg,
       barDiaMm: dia, barSpacingMm: spc,
-      aci318Formula: 'c + 0.30*ln1 + 0.30*ln2 (ACI 318-19 Fig. 8.7.4.1.3a); distW = c2 + 6*t (exceeds ACI 318-19 8.4.2.2.3 c2+3h)',
+      aci318Formula: 'c + 0.30*ln1 + 0.30*ln2 (ACI 318-19 Fig. 8.7.4.1.3a, symmetric); distW = c2 + 6*t (exceeds ACI 318-19 8.4.2.2.3 c2+3h)',
       totalSteelM: 0,
       columnDetails: [],
       boq
@@ -2318,65 +2319,86 @@
     const clampX = (x) => Math.max(sb.minX + cover, Math.min(sb.maxX - cover, x));
     const clampY = (y) => Math.max(sb.minY + cover, Math.min(sb.maxY - cover, y));
 
-    // Whole-sheet non-overlapping label placement registry (pre-seeded with column footprints)
+    // Whole-sheet non-overlapping straddle label placement registry
     const occupiedLabelBoxes = [];
     const colAvoidBoxes = cols.map(c => ({ minX: c.bbox.minX - 60, maxX: c.bbox.maxX + 60, minY: c.bbox.minY - 60, maxY: c.bbox.maxY + 60 }));
     const boxesCollide = (a, b) => a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY && a.maxY > b.minY;
 
-    // Place a 1-line or 2-line horizontal label without overlapping any other rebar label (adds short leader if shifted > 250 mm)
-    const placeNonOverlappingLabel = (anchorX, anchorY, prefX, prefY, line1, line2, textH) => {
+    // Place a 2-line straddle label with line1 ("T12-200-T") ABOVE the bar and line2 ("L=XXXX") BELOW the bar,
+    // centered on the bar/group, sliding along the bar first to avoid overlaps (short leader only if displaced off-bar)
+    const placeStraddleLabel = (barMidX, barMidY, isVert, barSpanLen, line1, line2, textH) => {
       const maxChars = Math.max(String(line1).length, String(line2 || '').length);
-      const boxW = maxChars * textH * 0.62 + 120;
-      const linePitch = textH * 1.42;
-      const boxH = (line2 ? linePitch * 2 : linePitch) + 80;
+      const txtLen = maxChars * textH * 0.62;
+      const gap = Math.round(textH * 0.45); // Gap from bar line to each text line
+      const halfSpan = Math.max(0, barSpanLen * 0.35);
 
-      const makeBox = (lx, ly) => ({ minX: lx - 40, maxX: lx + boxW, minY: ly - 40, maxY: ly + boxH });
-      const offsets = [[0, 0]];
-      for (const r of [280, 560, 880, 1250, 1650, 2100, 2600, 3200]) {
-        for (const [dx, dy] of [[0, r], [0, -r], [r, 0], [-r, 0], [r, r], [-r, r], [r, -r], [-r, -r], [r * 1.4, 0], [-r * 1.4, 0]]) {
-          offsets.push([dx, dy]);
+      const makeBox = (cx, cy, rotV) => {
+        if (!rotV) {
+          const halfW = txtLen * 0.5 + 40;
+          const halfH = textH + gap + 35;
+          return { minX: cx - halfW, maxX: cx + halfW, minY: cy - halfH, maxY: cy + halfH };
+        } else {
+          const halfW = textH + gap + 35;
+          const halfH = txtLen * 0.5 + 40;
+          return { minX: cx - halfW, maxX: cx + halfW, minY: cy - halfH, maxY: cy + halfH };
+        }
+      };
+
+      // Candidate centers: first slide along the bar itself (keeping the bar cleanly between the two lines!)
+      const cands = [{ x: barMidX, y: barMidY, onBar: true }];
+      for (const s of [350, -350, 700, -700, 1100, -1100, 1500, -1500]) {
+        if (Math.abs(s) <= halfSpan) {
+          cands.push(isVert ? { x: barMidX, y: barMidY + s, onBar: true } : { x: barMidX + s, y: barMidY, onBar: true });
+        }
+      }
+      // Fallback off-bar candidates if bar is crowded
+      for (const r of [420, 820, 1250, 1750, 2300, 2900]) {
+        for (const [dx, dy] of [[0, r], [0, -r], [r, 0], [-r, 0], [r, r], [-r, r], [r, -r], [-r, -r]]) {
+          cands.push({ x: barMidX + dx, y: barMidY + dy, onBar: false });
         }
       }
 
-      let chosenX = prefX, chosenY = prefY, chosenBox = makeBox(prefX, prefY);
-      // Pass 1: avoid both existing labels AND column boxes
+      let chosen = { x: barMidX, y: barMidY, onBar: true }, chosenBox = makeBox(barMidX, barMidY, isVert);
       let placed = false;
-      for (const [dx, dy] of offsets) {
-        const lx = Math.max(sb.minX + 80, Math.min(sb.maxX - boxW - 80, prefX + dx));
-        const ly = Math.max(sb.minY + 80, Math.min(sb.maxY - boxH - 80, prefY + dy));
-        const cand = makeBox(lx, ly);
-        if (!occupiedLabelBoxes.some(b => boxesCollide(cand, b)) && !colAvoidBoxes.some(b => boxesCollide(cand, b))) {
-          chosenX = lx; chosenY = ly; chosenBox = cand; placed = true; break;
+      for (const c of cands) {
+        const bx = makeBox(c.x, c.y, isVert);
+        if (!occupiedLabelBoxes.some(b => boxesCollide(bx, b)) && !colAvoidBoxes.some(b => boxesCollide(bx, b))) {
+          chosen = c; chosenBox = bx; placed = true; break;
         }
       }
-      // Pass 2: if tight, allow overlapping column box but NEVER another rebar label
       if (!placed) {
-        for (const [dx, dy] of offsets) {
-          const lx = Math.max(sb.minX - 1500, Math.min(sb.maxX + 1200, prefX + dx));
-          const ly = Math.max(sb.minY - 1200, Math.min(sb.maxY + 1200, prefY + dy));
-          const cand = makeBox(lx, ly);
-          if (!occupiedLabelBoxes.some(b => boxesCollide(cand, b))) {
-            chosenX = lx; chosenY = ly; chosenBox = cand; placed = true; break;
+        for (const c of cands) {
+          const bx = makeBox(c.x, c.y, isVert);
+          if (!occupiedLabelBoxes.some(b => boxesCollide(bx, b))) {
+            chosen = c; chosenBox = bx; placed = true; break;
           }
         }
       }
 
       occupiedLabelBoxes.push(chosenBox);
-      stats.labelBoxes.push({ ...chosenBox, text: line2 ? `${line1} / ${line2}` : line1 });
+      stats.labelBoxes.push({ ...chosenBox, text: `${line1} | ${line2}`, isVert, onBar: chosen.onBar });
 
-      if (line2) {
-        recs.push(buildRebarTextRecord(chosenX, chosenY + linePitch, zRef, line1, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
-        recs.push(buildRebarTextRecord(chosenX, chosenY, zRef, line2, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
+      if (!isVert) {
+        // Horizontal bar: line1 ABOVE bar (y = cy + gap), line2 BELOW bar (y = cy - gap - textH), centered at cx
+        const x1 = chosen.x - (String(line1).length * textH * 0.62) * 0.5;
+        const x2 = chosen.x - (String(line2).length * textH * 0.62) * 0.5;
+        recs.push(buildRebarTextRecord(x1, chosen.y + gap, zRef, line1, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        recs.push(buildRebarTextRecord(x2, chosen.y - gap - textH, zRef, line2, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
       } else {
-        recs.push(buildRebarTextRecord(chosenX, chosenY, zRef, line1, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        // Vertical bar (rot 90°): line1 LEFT/ABOVE bar (x = cx - gap), line2 RIGHT/BELOW bar (x = cx + gap + textH), centered at cy
+        const y1 = chosen.y - (String(line1).length * textH * 0.62) * 0.5;
+        const y2 = chosen.y - (String(line2).length * textH * 0.62) * 0.5;
+        recs.push(buildRebarTextRecord(chosen.x - gap, y1, zRef, line1, 90, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        recs.push(buildRebarTextRecord(chosen.x + gap + textH, y2, zRef, line2, 90, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
       }
 
-      // Draw short clean leader line if label was displaced > 250 mm from anchor
-      const nearestX = Math.max(chosenBox.minX, Math.min(chosenBox.maxX, anchorX));
-      const nearestY = Math.max(chosenBox.minY, Math.min(chosenBox.maxY, anchorY));
-      if (Math.hypot(nearestX - anchorX, nearestY - anchorY) > 250) {
-        recs.push(buildLineRecord({ x: anchorX, y: anchorY }, { x: nearestX, y: nearestY }, zRef, L_DIM, allocHandle, modelSpaceHandle));
-        stats.leadersDrawn++;
+      if (!chosen.onBar) {
+        const nearestX = Math.max(chosenBox.minX, Math.min(chosenBox.maxX, barMidX));
+        const nearestY = Math.max(chosenBox.minY, Math.min(chosenBox.maxY, barMidY));
+        if (Math.hypot(nearestX - barMidX, nearestY - barMidY) > 250) {
+          recs.push(buildLineRecord({ x: barMidX, y: barMidY }, { x: nearestX, y: nearestY }, zRef, L_DIM, allocHandle, modelSpaceHandle));
+          stats.leadersDrawn++;
+        }
       }
     };
 
@@ -2439,60 +2461,91 @@
 
         const calloutStr = `T${dia}-${spc}-T`;
 
-        // --- X-Direction Top Bar (ACI 318-19: c + 0.30*lnL + 0.30*lnR; drop case = max(dropW, ACI)) ---
+        // --- X-Direction Top Bar (EXACTLY centered on column centerline y = cb.cy, symmetric bar length & distribution) ---
         const lnL = findClearSpan(cb, 'L'), lnR = findClearSpan(cb, 'R');
-        const aciExtL = nearL ? (cb.minX - sb.minX - cover) : (0.30 * lnL);
-        const aciExtR = nearR ? (sb.maxX - cb.maxX - cover) : (0.30 * lnR);
-        const aciLenX = cb.w + aciExtL + aciExtR;
+        const symHalfExtX = Math.max(0.30 * lnL, 0.30 * lnR, drop ? (drop.bbox.w - cb.w) / 2 : 0);
+        const symHalfLenX = cb.w / 2 + symHalfExtX;
+        const maxAvailL = cb.cx - (sb.minX + cover), maxAvailR = (sb.maxX - cover) - cb.cx;
+        let xStart, xEnd;
+        if (!nearL && !nearR) {
+          // Interior in X: strictly symmetric about column center cb.cx (centerOffsetX = 0!)
+          const hLen = Math.min(symHalfLenX, maxAvailL, maxAvailR);
+          xStart = cb.cx - hLen; xEnd = cb.cx + hLen;
+        } else {
+          xStart = nearL ? (sb.minX + cover) : clampX(cb.cx - symHalfLenX);
+          xEnd = nearR ? (sb.maxX - cover) : clampX(cb.cx + symHalfLenX);
+        }
+        const aciLenX = cb.w + 0.30 * lnL + 0.30 * lnR;
         const useDropX = drop && drop.bbox.w >= aciLenX;
-        const xStart = nearL ? (sb.minX + cover) : clampX(useDropX ? drop.bbox.minX : (cb.minX - aciExtL));
-        const xEnd = nearR ? (sb.maxX - cover) : clampX(useDropX ? drop.bbox.maxX : (cb.maxX + aciExtR));
         const actualLenX = roundNearest(Math.abs(xEnd - xStart) + (nearL ? hookLeg : 0) + (nearR ? hookLeg : 0), roundStep);
-        const distWYRaw = cb.h + 6 * tAbove;
-        const distWY = Math.min(distWYRaw, clampY(cb.cy + distWYRaw / 2) - clampY(cb.cy - distWYRaw / 2));
+        // Symmetric distribution width about cb.cy (col height + 3*t each side)
+        const halfDistYRaw = cb.h / 2 + 3 * tAbove;
+        const halfDistY = (!nearD && !nearU)
+          ? Math.min(halfDistYRaw, cb.cy - (sb.minY + cover), (sb.maxY - cover) - cb.cy)
+          : halfDistYRaw;
+        const dY1 = clampY(cb.cy - halfDistY), dY2 = clampY(cb.cy + halfDistY);
+        const distWY = dY2 - dY1;
         const cntX = Math.max(2, Math.ceil(distWY / spc) + 1);
 
-        const barYx = cb.cy + (nearU ? -160 : 160);
+        const barYx = cb.cy; // EXACTLY on column horizontal centerline (offset = 0!)
         const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg, nearU ? -1 : 1);
         recs.push(buildRebarPolylineRecord(ptsX, zRef, L_TOP, allocHandle, modelSpaceHandle));
         const dotXx = (xStart + xEnd) / 2;
         for (const r of buildRebarDotRecords(dotXx, barYx, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-        placeNonOverlappingLabel(dotXx, barYx, dotXx - 450, nearU ? (barYx - 520) : (barYx + 160), calloutStr, `L=${actualLenX}`, barTextH);
-        const dY1 = clampY(cb.cy - distWY / 2), dY2 = clampY(cb.cy + distWY / 2);
+        placeStraddleLabel(dotXx, barYx, false, Math.abs(xEnd - xStart), calloutStr, `L=${actualLenX}`, barTextH);
         const dimXPos = clampX(nearR ? (cb.minX - 420) : (cb.maxX + 420));
         recs.push(buildLinearDimensionRecord(
           { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, { x: dimXPos + 140, y: (dY1 + dY2) / 2 },
-          90.0, dY2 - dY1, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+          90.0, distWY, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
         ));
         stats.colBarsDrawn++;
         if (nearL || nearR) stats.hookedBars++;
         boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
 
-        // --- Y-Direction Top Bar (ACI 318-19: c + 0.30*lnD + 0.30*lnU; drop case = max(dropH, ACI)) ---
+        // --- Y-Direction Top Bar (EXACTLY centered on column centerline x = cb.cx, symmetric bar length & distribution) ---
         const lnD = findClearSpan(cb, 'D'), lnU = findClearSpan(cb, 'U');
-        const aciExtD = nearD ? (cb.minY - sb.minY - cover) : (0.30 * lnD);
-        const aciExtU = nearU ? (sb.maxY - cb.maxY - cover) : (0.30 * lnU);
-        const aciLenY = cb.h + aciExtD + aciExtU;
+        const symHalfExtY = Math.max(0.30 * lnD, 0.30 * lnU, drop ? (drop.bbox.h - cb.h) / 2 : 0);
+        const symHalfLenY = cb.h / 2 + symHalfExtY;
+        const maxAvailD = cb.cy - (sb.minY + cover), maxAvailU = (sb.maxY - cover) - cb.cy;
+        let yStart, yEnd;
+        if (!nearD && !nearU) {
+          // Interior in Y: strictly symmetric about column center cb.cy (centerOffsetY = 0!)
+          const hLen = Math.min(symHalfLenY, maxAvailD, maxAvailU);
+          yStart = cb.cy - hLen; yEnd = cb.cy + hLen;
+        } else {
+          yStart = nearD ? (sb.minY + cover) : clampY(cb.cy - symHalfLenY);
+          yEnd = nearU ? (sb.maxY - cover) : clampY(cb.cy + symHalfLenY);
+        }
+        const aciLenY = cb.h + 0.30 * lnD + 0.30 * lnU;
         const useDropY = drop && drop.bbox.h >= aciLenY;
-        const yStart = nearD ? (sb.minY + cover) : clampY(useDropY ? drop.bbox.minY : (cb.minY - aciExtD));
-        const yEnd = nearU ? (sb.maxY - cover) : clampY(useDropY ? drop.bbox.maxY : (cb.maxY + aciExtU));
         const actualLenY = roundNearest(Math.abs(yEnd - yStart) + (nearD ? hookLeg : 0) + (nearU ? hookLeg : 0), roundStep);
-        const distWXRaw = cb.w + 6 * tAbove;
-        const distWX = Math.min(distWXRaw, clampX(cb.cx + distWXRaw / 2) - clampX(cb.cx - distWXRaw / 2));
+        const halfDistXRaw = cb.w / 2 + 3 * tAbove;
+        const halfDistX = (!nearL && !nearR)
+          ? Math.min(halfDistXRaw, cb.cx - (sb.minX + cover), (sb.maxX - cover) - cb.cx)
+          : halfDistXRaw;
+        const dX1 = clampX(cb.cx - halfDistX), dX2 = clampX(cb.cx + halfDistX);
+        const distWX = dX2 - dX1;
         const cntY = Math.max(2, Math.ceil(distWX / spc) + 1);
 
-        const barXy = cb.cx + (nearR ? -160 : 160);
+        const barXy = cb.cx; // EXACTLY on column vertical centerline (offset = 0!)
         const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg, nearR ? 1 : -1);
         recs.push(buildRebarPolylineRecord(ptsY, zRef, L_TOP, allocHandle, modelSpaceHandle));
         const dotYy = (yStart + yEnd) / 2;
         for (const r of buildRebarDotRecords(barXy, dotYy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-        placeNonOverlappingLabel(barXy, dotYy, nearR ? (barXy - 1150) : (barXy + 180), dotYy - 160, calloutStr, `L=${actualLenY}`, barTextH);
+        placeStraddleLabel(barXy, dotYy, true, Math.abs(yEnd - yStart), calloutStr, `L=${actualLenY}`, barTextH);
         stats.colBarsDrawn++;
         if (nearD || nearU) stats.hookedBars++;
         boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) Y`, callout: calloutStr, dia, spc, lengthMm: actualLenY, distWidthMm: Math.round(distWX), count: cntY, totalM: Number(((cntY * actualLenY) / 1000).toFixed(2)) });
 
         stats.columnDetails.push({
           colIndex: ci + 1, type: colType, hasDrop: !!drop, tAboveMm: tAbove,
+          colCx: Math.round(cb.cx), colCy: Math.round(cb.cy),
+          barXCenterOffsetY: Number(Math.abs(barYx - cb.cy).toFixed(2)),
+          barXMidOffsetX: Number(Math.abs((xStart + xEnd) / 2 - cb.cx).toFixed(2)),
+          barYCenterOffsetX: Number(Math.abs(barXy - cb.cx).toFixed(2)),
+          barYMidOffsetY: Number(Math.abs((yStart + yEnd) / 2 - cb.cy).toFixed(2)),
+          distYCenterOffset: Number(Math.abs((dY1 + dY2) / 2 - cb.cy).toFixed(2)),
+          distXCenterOffset: Number(Math.abs((dX1 + dX2) / 2 - cb.cx).toFixed(2)),
           lnL: Math.round(lnL), lnR: Math.round(lnR), lnD: Math.round(lnD), lnU: Math.round(lnU),
           lenX: actualLenX, distWY: Math.round(distWY), countX: cntX, hookX: nearL || nearR, aciGovX: !!drop && !useDropX,
           lenY: actualLenY, distWX: Math.round(distWX), countY: cntY, hookY: nearD || nearU, aciGovY: !!drop && !useDropY
@@ -2501,28 +2554,30 @@
     }
 
     // =========================================================================
-    // 2. OPENING TRIMMER BARS (ES-SUR OPENINGS — SKIP SIDES ADJACENT TO A BEAM!)
+    // 2. OPENING TRIMMER BARS (ES-SUR OPENINGS — SKIP SIDES ON BEAMS OR WALLS/CORE!)
+    //    Place trimmer bars ONLY where the opening edge borders concrete slab or drop panel.
     // =========================================================================
     const beamBoxes = (beams || []).map(b => b.bbox);
-    const isEdgeAdjacentToBeam = (ob, side) => {
+    const wallBoxes = (walls || []).map(w => w.bbox);
+    const edgeTouchesBoxes = (ob, side, boxList) => {
       const prox = 300.0; // Within 300 mm of opening edge
-      for (const bb of beamBoxes) {
+      for (const bb of boxList) {
         if (side === 'left') {
           const distX = Math.max(0, ob.minX - bb.maxX, bb.minX - ob.minX);
           const ovY = Math.min(ob.maxY, bb.maxY) - Math.max(ob.minY, bb.minY);
-          if (distX <= prox && ovY >= ob.h * 0.40) return true;
+          if (distX <= prox && ovY >= ob.h * 0.35) return true;
         } else if (side === 'right') {
           const distX = Math.max(0, bb.minX - ob.maxX, ob.maxX - bb.maxX);
           const ovY = Math.min(ob.maxY, bb.maxY) - Math.max(ob.minY, bb.minY);
-          if (distX <= prox && ovY >= ob.h * 0.40) return true;
+          if (distX <= prox && ovY >= ob.h * 0.35) return true;
         } else if (side === 'top') {
           const distY = Math.max(0, bb.minY - ob.maxY, ob.maxY - bb.maxY);
           const ovX = Math.min(ob.maxX, bb.maxX) - Math.max(ob.minX, bb.minX);
-          if (distY <= prox && ovX >= ob.w * 0.40) return true;
+          if (distY <= prox && ovX >= ob.w * 0.35) return true;
         } else if (side === 'bottom') {
           const distY = Math.max(0, ob.minY - bb.maxY, bb.minY - ob.minY);
           const ovX = Math.min(ob.maxX, bb.maxX) - Math.max(ob.minX, bb.minX);
-          if (distY <= prox && ovX >= ob.w * 0.40) return true;
+          if (distY <= prox && ovX >= ob.w * 0.35) return true;
         }
       }
       return false;
@@ -2538,34 +2593,37 @@
         const lenH = roundNearest(x2 - x1, roundStep);
         const lenV = roundNearest(y2 - y1, roundStep);
 
-        const skipTop = isEdgeAdjacentToBeam(ob, 'top');
-        const skipBot = isEdgeAdjacentToBeam(ob, 'bottom');
-        const skipLeft = isEdgeAdjacentToBeam(ob, 'left');
-        const skipRight = isEdgeAdjacentToBeam(ob, 'right');
+        const checkSide = (side) => {
+          if (edgeTouchesBoxes(ob, side, wallBoxes)) { stats.openingWallSidesSkipped++; return 'wall'; }
+          if (edgeTouchesBoxes(ob, side, beamBoxes)) { stats.openingBeamSidesSkipped++; return 'beam'; }
+          stats.openingSlabSidesTrimmed++;
+          return 'slab';
+        };
+        const sTop = checkSide('top'), sBot = checkSide('bottom'), sLeft = checkSide('left'), sRight = checkSide('right');
 
         let hBars = 0, vBars = 0;
         for (const off of [off1, off2]) {
-          if (!skipTop) { recs.push(buildLineRecord({ x: x1, y: clampY(ob.maxY + off) }, { x: x2, y: clampY(ob.maxY + off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
-          if (!skipBot) { recs.push(buildLineRecord({ x: x1, y: clampY(ob.minY - off) }, { x: x2, y: clampY(ob.minY - off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
-          if (!skipLeft) { recs.push(buildLineRecord({ x: clampX(ob.minX - off), y: y1 }, { x: clampX(ob.minX - off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
-          if (!skipRight) { recs.push(buildLineRecord({ x: clampX(ob.maxX + off), y: y1 }, { x: clampX(ob.maxX + off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
+          if (sTop === 'slab') { recs.push(buildLineRecord({ x: x1, y: clampY(ob.maxY + off) }, { x: x2, y: clampY(ob.maxY + off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
+          if (sBot === 'slab') { recs.push(buildLineRecord({ x: x1, y: clampY(ob.minY - off) }, { x: x2, y: clampY(ob.minY - off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
+          if (sLeft === 'slab') { recs.push(buildLineRecord({ x: clampX(ob.minX - off), y: y1 }, { x: clampX(ob.minX - off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
+          if (sRight === 'slab') { recs.push(buildLineRecord({ x: clampX(ob.maxX + off), y: y1 }, { x: clampX(ob.maxX + off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
         }
-        const skippedHere = (skipTop ? 1 : 0) + (skipBot ? 1 : 0) + (skipLeft ? 1 : 0) + (skipRight ? 1 : 0);
-        stats.openingBeamSidesSkipped += skippedHere;
-        stats.openingSlabSidesTrimmed += (4 - skippedHere);
         stats.openingTrimmerBars += (hBars + vBars);
         stats.openingsTrimmed++;
 
-        if (hBars > 0 || vBars > 0) {
-          placeNonOverlappingLabel(ob.cx, ob.maxY + off2, ob.cx - 420, clampY(ob.maxY + off2 + 110), `2T${trimDia}-TRIM`, `L=${hBars >= vBars ? lenH : lenV}`, trimTextH);
-        }
+        // Straddle label on one active trimmer side (2T12-TRIM above bar, L=XXXX below bar)
+        if (sTop === 'slab') placeStraddleLabel((x1 + x2) / 2, clampY(ob.maxY + off2), false, x2 - x1, `2T${trimDia}-TRIM`, `L=${lenH}`, trimTextH);
+        else if (sBot === 'slab') placeStraddleLabel((x1 + x2) / 2, clampY(ob.minY - off2), false, x2 - x1, `2T${trimDia}-TRIM`, `L=${lenH}`, trimTextH);
+        else if (sLeft === 'slab') placeStraddleLabel(clampX(ob.minX - off2), (y1 + y2) / 2, true, y2 - y1, `2T${trimDia}-TRIM`, `L=${lenV}`, trimTextH);
+        else if (sRight === 'slab') placeStraddleLabel(clampX(ob.maxX + off2), (y1 + y2) / 2, true, y2 - y1, `2T${trimDia}-TRIM`, `L=${lenV}`, trimTextH);
+
         if (hBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Horiz`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenH, distWidthMm: Math.round(ob.w), count: hBars, totalM: Number(((hBars * lenH) / 1000).toFixed(2)) });
         if (vBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Vert`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenV, distWidthMm: Math.round(ob.h), count: vBars, totalM: Number(((vBars * lenV) / 1000).toFixed(2)) });
       }
     }
 
     // =========================================================================
-    // 3. CORE / SHEAR WALL TOP ADDITIONAL BARS (Parallel + Perpendicular Hooked)
+    // 3. CORE / SHEAR WALL TOP ADDITIONAL BARS (Parallel + Perpendicular Hooked, Straddle Labels)
     // =========================================================================
     if (opts.rebarIncludeWalls && walls.length > 0) {
       const extW = 1000.0;
@@ -2581,7 +2639,7 @@
           const pLen = roundNearest(px2 - px1, roundStep);
           recs.push(buildRebarPolylineRecord([{ x: px1, y: py }, { x: px2, y: py }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((px1 + px2) / 2, py, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          placeNonOverlappingLabel((px1 + px2) / 2, py, (px1 + px2) / 2 - 420, py + 120, calloutStr, `L=${pLen}`, barTextH);
+          placeStraddleLabel((px1 + px2) / 2, py, false, px2 - px1, calloutStr, `L=${pLen}`, barTextH);
           stats.wallParallelBars++;
           const pCnt = Math.max(3, Math.ceil((wb.h + 4 * (mainSlabThick || 250)) / spc) + 1);
           boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.h + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
@@ -2595,7 +2653,7 @@
           const ptsP = buildHookedBarPoints(wb.cx, y0, wb.cx, y1, true, false, hookLeg, 1);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(wb.cx, (y0 + y1) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          placeNonOverlappingLabel(wb.cx, (y0 + y1) / 2, wb.cx + 180, (y0 + y1) / 2 - 120, calloutStr, `L=${actualPerp}`, barTextH);
+          placeStraddleLabel(wb.cx, (y0 + y1) / 2, true, Math.abs(y1 - y0), calloutStr, `L=${actualPerp}`, barTextH);
           stats.wallPerpBars++;
           stats.hookedBars++;
           const perpCnt = Math.max(2, Math.ceil(wb.w / spc) + 1);
@@ -2606,7 +2664,7 @@
           const pLen = roundNearest(py2 - py1, roundStep);
           recs.push(buildRebarPolylineRecord([{ x: px, y: py1 }, { x: px, y: py2 }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(px, (py1 + py2) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          placeNonOverlappingLabel(px, (py1 + py2) / 2, px - 1050, (py1 + py2) / 2 - 120, calloutStr, `L=${pLen}`, barTextH);
+          placeStraddleLabel(px, (py1 + py2) / 2, true, py2 - py1, calloutStr, `L=${pLen}`, barTextH);
           stats.wallParallelBars++;
           const pCnt = Math.max(3, Math.ceil((wb.w + 4 * (mainSlabThick || 250)) / spc) + 1);
           boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.w + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
@@ -2620,7 +2678,7 @@
           const ptsP = buildHookedBarPoints(x0, wb.cy, x1, wb.cy, true, false, hookLeg, 1);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((x0 + x1) / 2, wb.cy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          placeNonOverlappingLabel((x0 + x1) / 2, wb.cy, (x0 + x1) / 2 - 420, wb.cy + 140, calloutStr, `L=${actualPerp}`, barTextH);
+          placeStraddleLabel((x0 + x1) / 2, wb.cy, false, Math.abs(x1 - x0), calloutStr, `L=${actualPerp}`, barTextH);
           stats.wallPerpBars++;
           stats.hookedBars++;
           const perpCnt = Math.max(2, Math.ceil(wb.h / spc) + 1);
