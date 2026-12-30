@@ -2414,19 +2414,26 @@
     return { records: recs, bbox };
   }
 
-  // Permanent Skill: GA Beam-to-Beam Intersection Analyzer (supporting/carrying vs supported/carried)
-  // Continuous-through beam = supporting; terminating/entering beam = supported (trimmed to supporting face)
-  function analyzeBeamBeamIntersections(uniqueBeamPolys) {
+  // Permanent Skill (Rev 12): GA Filleted Beam-to-Beam Junction Solver (whole-plan scan)
+  // Detects every perpendicular beam-beam junction (T, L-corner, cross), trims against columns/walls,
+  // extends L-corner centerline stops to far face, and merges connected beams via unionOrthogonalRects
+  // into ONE clean continuous filleted outer outline with ZERO internal crossing or seam lines.
+  function analyzeBeamBeamIntersections(uniqueBeamPolys, supportObstacles = []) {
     const entries = [...uniqueBeamPolys.entries()].map(([key, v]) => ({ key, pts: v.pts, bbox: polyBBox2D(v.pts), z: v.z }));
     const byKey = new Map();
+    const adj = new Map(entries.map(e => [e.key, new Set()]));
     const junctions = [];
+    const touchTol = 25.0; // Catch both penetrating overlaps AND flush/near-touching T & L beam junctions
+
     for (let i = 0; i < entries.length; i++) {
       for (let j = i + 1; j < entries.length; j++) {
         const A = entries[i], B = entries[j];
         const a = A.bbox, b = B.bbox;
         const ovX = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
         const ovY = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
-        if (ovX <= 2.0 || ovY <= 2.0) continue; // No interior overlap (end-to-end touching is not a penetration)
+        if (ovX < -touchTol || ovY < -touchTol) continue;
+        // Must overlap in at least one axis by > 20 mm and at least touch in the other axis
+        if (Math.max(ovX, ovY) <= 20.0) continue;
         const aHoriz = a.w >= a.h, bHoriz = b.w >= b.h;
         if (aHoriz === bHoriz) continue; // Parallel / collinear beams
 
@@ -2438,7 +2445,6 @@
         } else if (bThroughA && !aThroughB) {
           supporting = B; supported = A; reason = 'continuous-through';
         } else {
-          // Cross or L-corner tie-breaker: wider beam carries narrower; if equal width, longer span carries shorter
           const wA = Math.min(a.w, a.h), wB = Math.min(b.w, b.h);
           const lA = Math.max(a.w, a.h), lB = Math.max(b.w, b.h);
           if (Math.abs(wA - wB) > 5) {
@@ -2449,13 +2455,76 @@
         }
         if (!byKey.has(supported.key)) byKey.set(supported.key, []);
         byKey.get(supported.key).push(supporting.pts);
+        adj.get(A.key).add(B.key);
+        adj.get(B.key).add(A.key);
         junctions.push({
           supportingKey: supporting.key, supportedKey: supported.key, reason,
           overlapMm: `${Math.round(ovX)}x${Math.round(ovY)}`
         });
       }
     }
-    return { byKey, junctionsFound: junctions.length, junctions };
+
+    // Build connected components of intersecting/touching beams and compute clean FILLETED union outlines!
+    const entryByKey = new Map(entries.map(e => [e.key, e]));
+    const visited = new Set();
+    const filletedByKey = new Map(); // key -> { leader: bool, polys: [...], mergedAway: bool }
+    let filletedComponents = 0;
+
+    for (const e of entries) {
+      if (visited.has(e.key) || adj.get(e.key).size === 0) continue;
+      const compKeys = [];
+      const q = [e.key];
+      visited.add(e.key);
+      while (q.length) {
+        const cur = q.shift();
+        compKeys.push(cur);
+        for (const nxt of adj.get(cur)) {
+          if (!visited.has(nxt)) { visited.add(nxt); q.push(nxt); }
+        }
+      }
+      if (compKeys.length < 2) continue;
+
+      // Trim each beam in the component against columns/walls first, then close tiny <=25mm junction gaps
+      const compRects = [];
+      for (const k of compKeys) {
+        const bm = entryByKey.get(k);
+        const trimmed = supportObstacles.length > 0 ? computeTrimmedBeamRects(bm.pts, supportObstacles) : { trimmed: false, rects: [bm.pts] };
+        const rectsToUse = trimmed.trimmed ? trimmed.rects : [bm.pts];
+        for (const rPts of rectsToUse) {
+          const rb = polyBBox2D(rPts);
+          compRects.push({ x1: rb.minX, y1: rb.minY, x2: rb.maxX, y2: rb.maxY });
+        }
+      }
+      // Close any flush/gap <= 25mm between touching perpendicular rects in the component so union is 1 seamless polygon
+      for (let i = 0; i < compRects.length; i++) {
+        for (let j = i + 1; j < compRects.length; j++) {
+          const a = compRects[i], b = compRects[j];
+          const aH = (a.x2 - a.x1) >= (a.y2 - a.y1), bH = (b.x2 - b.x1) >= (b.y2 - b.y1);
+          if (aH === bH) continue;
+          const ovX = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+          const ovY = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+          if (ovX >= -touchTol && ovX <= 2 && ovY > 20) {
+            if (a.x2 <= b.x1 + 2) a.x2 = b.x1 + 5;
+            else if (b.x2 <= a.x1 + 2) b.x2 = a.x1 + 5;
+          }
+          if (ovY >= -touchTol && ovY <= 2 && ovX > 20) {
+            if (a.y2 <= b.y1 + 2) a.y2 = b.y1 + 5;
+            else if (b.y2 <= a.y1 + 2) b.y2 = a.y1 + 5;
+          }
+        }
+      }
+      const mergedPolys = unionOrthogonalRects(compRects);
+      if (mergedPolys.length > 0) {
+        filletedComponents++;
+        const leaderKey = compKeys[0];
+        filletedByKey.set(leaderKey, { leader: true, polys: mergedPolys, mergedAway: false });
+        for (let c = 1; c < compKeys.length; c++) {
+          filletedByKey.set(compKeys[c], { leader: false, polys: [], mergedAway: true });
+        }
+      }
+    }
+
+    return { byKey, filletedByKey, filletedComponents, junctionsFound: junctions.length, junctions };
   }
 
   // Main Reinforcement Generator — ACI 318-19 Fig. 8.7.4.1.3a + SAMPLE.dxf + Beam-Side Opening Skip + Non-Overlapping Labels
@@ -2493,6 +2562,7 @@
       dropBoundaryGoverned: 0, codeLengthGoverned: 0,
       barsCheckedInSlab: 0, barsCorrectedToSlab: 0,
       beamOnColAffectedCols: 0, beamOnColSplitBars: 0, beamOnColDetails: [],
+      openingBarConflictsResolved: 0, openingDimConflictsResolved: 0, openingLabelConflictsResolved: 0,
       roundingStepMm: roundStep,
       hookLegMm: hookLeg,
       barDiaMm: dia, barSpacingMm: spc,
@@ -2548,25 +2618,107 @@
       return merged;
     };
 
-    const getSlabSpanAtLine = (isHoriz, fixedCoord, refCoord) => {
+    // =========================================================================
+    // PRIORITY #1 (ABSOLUTE): OPENING HARD EXCLUSION ZONES
+    // An opening has absolute priority over every other rule. NO bar, NO hook,
+    // NO distribution dimension, NO label, NO leader, NO mesh may pass through any opening.
+    // =========================================================================
+    const openingBoxesRaw = (openings || []).map(o => o.bbox);
+    const openingAvoidBoxes = openingBoxesRaw.map(ob => ({
+      minX: ob.minX - 45, maxX: ob.maxX + 45, minY: ob.minY - 45, maxY: ob.maxY + 45
+    }));
+    const segIntersectsBoxInt = (x1, y1, x2, y2, b, tol = 2.0) => {
+      const minX = b.minX + tol, maxX = b.maxX - tol, minY = b.minY + tol, maxY = b.maxY - tol;
+      if (minX >= maxX || minY >= maxY) return false;
+      let t0 = 0, t1 = 1;
+      const dx = x2 - x1, dy = y2 - y1;
+      for (const [p, q] of [[-dx, x1 - minX], [dx, maxX - x1], [-dy, y1 - minY], [dy, maxY - y1]]) {
+        if (Math.abs(p) < 1e-9) { if (q < 0) return false; }
+        else {
+          const r = q / p;
+          if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+          else { if (r < t0) return false; if (r < t1) t1 = r; }
+        }
+      }
+      return t1 > t0 + 1e-4;
+    };
+    const segIntersectsAnyOpening = (x1, y1, x2, y2, tol = 2.0) =>
+      openingBoxesRaw.some(ob => segIntersectsBoxInt(x1, y1, x2, y2, ob, tol));
+
+    // Subtract opening exclusion intervals from slab intervals along y = fixedCoord (isHoriz) or x = fixedCoord (!isHoriz)
+    const subtractOpeningsFromIntervals = (isHoriz, fixedCoord, ivs) => {
+      let cur = ivs.map(iv => [iv[0], iv[1]]);
+      let cut = false;
+      for (const ob of openingBoxesRaw) {
+        const hitPerp = isHoriz
+          ? (fixedCoord > ob.minY - 2.0 && fixedCoord < ob.maxY + 2.0)
+          : (fixedCoord > ob.minX - 2.0 && fixedCoord < ob.maxX + 2.0);
+        if (!hitPerp) continue;
+        const cutLo = (isHoriz ? ob.minX : ob.minY) - cover;
+        const cutHi = (isHoriz ? ob.maxX : ob.maxY) + cover;
+        const next = [];
+        for (const [a, b] of cur) {
+          if (cutHi <= a || cutLo >= b) { next.push([a, b]); }
+          else {
+            cut = true;
+            if (cutLo > a + 10.0) next.push([a, cutLo]);
+            if (cutHi < b - 10.0) next.push([cutHi, b]);
+          }
+        }
+        cur = next;
+      }
+      return { intervals: cur, cut };
+    };
+
+    const getSlabSpanAtLine = (isHoriz, fixedCoord, refCoord, respectOpenings = true) => {
       const fallbackMin = isHoriz ? sb.minX : sb.minY;
       const fallbackMax = isHoriz ? sb.maxX : sb.maxY;
-      if (slabPolysAll.length === 0) {
-        return { rawMin: fallbackMin, rawMax: fallbackMax, minB: fallbackMin + cover, maxB: fallbackMax - cover };
+      let merged = [];
+      if (slabPolysAll.length > 0) {
+        merged = getPolyIntervalsAtLine(isHoriz, fixedCoord, slabPolysAll);
+        if (merged.length === 0) merged = getPolyIntervalsAtLine(isHoriz, fixedCoord + 5, slabPolysAll);
+        if (merged.length === 0) merged = getPolyIntervalsAtLine(isHoriz, fixedCoord - 5, slabPolysAll);
       }
-      // Sample slight offset +/-5 mm if fixedCoord lies right on a horizontal/vertical polygon edge
-      let merged = getPolyIntervalsAtLine(isHoriz, fixedCoord, slabPolysAll);
-      if (merged.length === 0) merged = getPolyIntervalsAtLine(isHoriz, fixedCoord + 5, slabPolysAll);
-      if (merged.length === 0) merged = getPolyIntervalsAtLine(isHoriz, fixedCoord - 5, slabPolysAll);
-      if (merged.length === 0) {
-        return { rawMin: fallbackMin, rawMax: fallbackMax, minB: fallbackMin + cover, maxB: fallbackMax - cover };
-      }
-      let best = merged[0], bestDist = Infinity;
+      if (merged.length === 0) merged = [[fallbackMin, fallbackMax]];
+      // Raw outer slab interval containing refCoord (for true slab-edge hook detection)
+      let rawBest = merged[0], rawDist = Infinity;
       for (const iv of merged) {
+        const d = (refCoord >= iv[0] && refCoord <= iv[1]) ? 0 : Math.min(Math.abs(refCoord - iv[0]), Math.abs(refCoord - iv[1]));
+        if (d < rawDist) { rawDist = d; rawBest = iv; }
+      }
+      // Apply cover inward on slab edges, then subtract ALL opening hard-exclusion intervals (Priority #1)
+      let concreteIvs = merged.map(([a, b]) => [a + cover, b - cover]).filter(([a, b]) => b > a + 20);
+      let clippedByOpening = false;
+      if (respectOpenings && openingBoxesRaw.length > 0 && concreteIvs.length > 0) {
+        const sub = subtractOpeningsFromIntervals(isHoriz, fixedCoord, concreteIvs);
+        if (sub.cut) { clippedByOpening = true; stats.openingBarConflictsResolved++; }
+        if (sub.intervals.length > 0) concreteIvs = sub.intervals;
+      }
+      let best = concreteIvs[0] || [rawBest[0] + cover, rawBest[1] - cover], bestDist = Infinity;
+      for (const iv of concreteIvs) {
         const d = (refCoord >= iv[0] && refCoord <= iv[1]) ? 0 : Math.min(Math.abs(refCoord - iv[0]), Math.abs(refCoord - iv[1]));
         if (d < bestDist) { bestDist = d; best = iv; }
       }
-      return { rawMin: best[0], rawMax: best[1], minB: best[0] + cover, maxB: best[1] - cover };
+      return { rawMin: rawBest[0], rawMax: rawBest[1], minB: best[0], maxB: best[1], clippedByOpening };
+    };
+
+    // Ensure a distribution dimension line NEVER crosses any opening interior (shift along bar or clip to opening-free span)
+    const resolveOpeningFreeDim = (isVertDim, dimPos, d1, d2, barStart, barEnd, barFixed) => {
+      const crosses = (pos, a, b) => isVertDim
+        ? segIntersectsAnyOpening(pos, a, pos, b, 2.0)
+        : segIntersectsAnyOpening(a, pos, b, pos, 2.0);
+      if (!crosses(dimPos, d1, d2)) return { dimPos, d1, d2 };
+      stats.openingDimConflictsResolved++;
+      // Try shifting dimPos along the bar to a clear spot
+      const loP = Math.min(barStart, barEnd) + 150, hiP = Math.max(barStart, barEnd) - 150;
+      for (const off of [250, -250, 500, -500, 800, -800, 1200, -1200]) {
+        const cand = dimPos + off;
+        if (cand >= loP && cand <= hiP && !crosses(cand, d1, d2)) return { dimPos: cand, d1, d2 };
+      }
+      // Otherwise clip [d1, d2] to the opening-free concrete span at dimPos containing barFixed
+      const sp = getSlabSpanAtLine(!isVertDim, dimPos, barFixed, true);
+      const nd1 = Math.max(d1, sp.minB), nd2 = Math.min(d2, sp.maxB);
+      return (nd2 > nd1 + 100) ? { dimPos, d1: nd1, d2: nd2 } : { dimPos, d1, d2 };
     };
 
     // Choose hookSign (+1 or -1) so EVERY vertex of the hooked bar (including hook leg tip!) lies strictly INSIDE the slab polygon
@@ -2741,29 +2893,40 @@
           cands.push(isVert ? { x: barMidX, y: barMidY + s, onBar: true } : { x: barMidX + s, y: barMidY, onBar: true });
         }
       }
-      // Fallback off-bar candidates if bar is crowded
-      for (const r of [420, 820, 1250, 1750, 2300, 2900]) {
+      // Fallback off-bar candidates if bar is crowded (expanded radii to clear dense opening cores)
+      for (const r of [420, 820, 1250, 1750, 2300, 2900, 3600, 4400, 5200, 6000]) {
         for (const [dx, dy] of [[0, r], [0, -r], [r, 0], [-r, 0], [r, r], [-r, r], [r, -r], [-r, -r]]) {
           cands.push({ x: barMidX + dx, y: barMidY + dy, onBar: false });
         }
       }
 
+      const hitsOpening = (bx) => openingAvoidBoxes.some(b => boxesCollide(bx, b));
+      const leaderHitsOpening = (bx) => {
+        const nx = Math.max(bx.minX, Math.min(bx.maxX, barMidX));
+        const ny = Math.max(bx.minY, Math.min(bx.maxY, barMidY));
+        return Math.hypot(nx - barMidX, ny - barMidY) > 250 && segIntersectsAnyOpening(barMidX, barMidY, nx, ny, 2.0);
+      };
+
       let chosen = { x: barMidX, y: barMidY, onBar: true }, chosenBox = makeBox(barMidX, barMidY, isVert);
+      const initialHitOpening = hitsOpening(chosenBox);
       let placed = false;
+      // Pass 1 (strictest): clear of openings (Priority #1), occupied labels, columns, and leader clear of openings
       for (const c of cands) {
         const bx = makeBox(c.x, c.y, isVert);
-        if (!occupiedLabelBoxes.some(b => boxesCollide(bx, b)) && !colAvoidBoxes.some(b => boxesCollide(bx, b))) {
+        if (!hitsOpening(bx) && !occupiedLabelBoxes.some(b => boxesCollide(bx, b)) && !colAvoidBoxes.some(b => boxesCollide(bx, b)) && !leaderHitsOpening(bx)) {
           chosen = c; chosenBox = bx; placed = true; break;
         }
       }
+      // Pass 2: clear of openings (Priority #1) and occupied labels
       if (!placed) {
         for (const c of cands) {
           const bx = makeBox(c.x, c.y, isVert);
-          if (!occupiedLabelBoxes.some(b => boxesCollide(bx, b))) {
+          if (!hitsOpening(bx) && !occupiedLabelBoxes.some(b => boxesCollide(bx, b))) {
             chosen = c; chosenBox = bx; placed = true; break;
           }
         }
       }
+      if (initialHitOpening && placed && !hitsOpening(chosenBox)) stats.openingLabelConflictsResolved++;
 
       occupiedLabelBoxes.push(chosenBox);
       stats.labelBoxes.push({ ...chosenBox, text: `${line1} | ${line2}`, isVert, onBar: chosen.onBar });
@@ -2785,7 +2948,7 @@
       if (!chosen.onBar) {
         const nearestX = Math.max(chosenBox.minX, Math.min(chosenBox.maxX, barMidX));
         const nearestY = Math.max(chosenBox.minY, Math.min(chosenBox.maxY, barMidY));
-        if (Math.hypot(nearestX - barMidX, nearestY - barMidY) > 250) {
+        if (Math.hypot(nearestX - barMidX, nearestY - barMidY) > 250 && !segIntersectsAnyOpening(barMidX, barMidY, nearestX, nearestY, 2.0)) {
           recs.push(buildLineRecord({ x: barMidX, y: barMidY }, { x: nearestX, y: nearestY }, zRef, L_DIM, allocHandle, modelSpaceHandle));
           stats.leadersDrawn++;
         }
@@ -2979,13 +3142,15 @@
           const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg);
           recs.push(buildRebarPolylineRecord(ptsX, zRef, L_TOP, allocHandle, modelSpaceHandle));
           const prefDimX = nearR ? (cb.minX - 420) : (cb.maxX + 420);
-          dimXPos = Math.max(xStart + 180, Math.min(xEnd - 180, Math.max(spanX.minB, Math.min(spanX.maxB, prefDimX))));
-          const dimXTextPt = { x: dimXPos - 105, y: (dY1 + dY2) / 2 };
+          const rawDimXPos = Math.max(xStart + 180, Math.min(xEnd - 180, Math.max(spanX.minB, Math.min(spanX.maxB, prefDimX))));
+          const resDimX = resolveOpeningFreeDim(true, rawDimXPos, dY1, dY2, xStart, xEnd, barYx);
+          dimXPos = resDimX.dimPos;
+          const dimXTextPt = { x: dimXPos - 105, y: (resDimX.d1 + resDimX.d2) / 2 };
           recs.push(buildLinearDimensionRecord(
-            { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, dimXTextPt,
-            90.0, distWY, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+            { x: cb.cx, y: resDimX.d1 }, { x: cb.cx, y: resDimX.d2 }, { x: dimXPos, y: resDimX.d2 }, dimXTextPt,
+            90.0, resDimX.d2 - resDimX.d1, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
           ));
-          registerDimTextBox(dimXTextPt.x, dimXTextPt.y, distWY, true, 125);
+          registerDimTextBox(dimXTextPt.x, dimXTextPt.y, resDimX.d2 - resDimX.d1, true, 125);
           stats.distDimsDrawn++;
           dotX_barX = dimXPos; dotY_barX = barYx;
           for (const r of buildRebarDotRecords(dotX_barX, dotY_barX, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
@@ -3094,13 +3259,15 @@
           const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg);
           recs.push(buildRebarPolylineRecord(ptsY, zRef, L_TOP, allocHandle, modelSpaceHandle));
           const prefDimY = nearU ? (cb.minY - 420) : (cb.maxY + 420);
-          dimYPos = Math.max(yStart + 180, Math.min(yEnd - 180, Math.max(spanY.minB, Math.min(spanY.maxB, prefDimY))));
-          const dimYTextPt = { x: (dX1 + dX2) / 2, y: dimYPos + 105 };
+          const rawDimYPos = Math.max(yStart + 180, Math.min(yEnd - 180, Math.max(spanY.minB, Math.min(spanY.maxB, prefDimY))));
+          const resDimY = resolveOpeningFreeDim(false, rawDimYPos, dX1, dX2, yStart, yEnd, barXy);
+          dimYPos = resDimY.dimPos;
+          const dimYTextPt = { x: (resDimY.d1 + resDimY.d2) / 2, y: dimYPos + 105 };
           recs.push(buildLinearDimensionRecord(
-            { x: dX1, y: cb.cy }, { x: dX2, y: cb.cy }, { x: dX2, y: dimYPos }, dimYTextPt,
-            0.0, distWX, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+            { x: resDimY.d1, y: cb.cy }, { x: resDimY.d2, y: cb.cy }, { x: resDimY.d2, y: dimYPos }, dimYTextPt,
+            0.0, resDimY.d2 - resDimY.d1, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
           ));
-          registerDimTextBox(dimYTextPt.x, dimYTextPt.y, distWX, false, 125);
+          registerDimTextBox(dimYTextPt.x, dimYTextPt.y, resDimY.d2 - resDimY.d1, false, 125);
           stats.distDimsDrawn++;
           dotX_barY = barXy; dotY_barY = dimYPos;
           for (const r of buildRebarDotRecords(dotX_barY, dotY_barY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
@@ -3187,13 +3354,6 @@
 
         const targetH = roundUpTo(ob.w + 2 * ext, roundStep);
         const targetV = roundUpTo(ob.h + 2 * ext, roundStep);
-        const oSpanH = getSlabSpanAtLine(true, ob.cy, ob.cx);
-        const oSpanV = getSlabSpanAtLine(false, ob.cx, ob.cy);
-        const fitOH = fitBarToTargetLength(ob.cx, targetH, oSpanH.minB, oSpanH.maxB, false, false);
-        const fitOV = fitBarToTargetLength(ob.cy, targetV, oSpanV.minB, oSpanV.maxB, false, false);
-        const x1 = fitOH.p0, x2 = fitOH.p1, lenH = fitOH.actualLen;
-        const y1 = fitOV.p0, y2 = fitOV.p1, lenV = fitOV.actualLen;
-        stats.barsCheckedInSlab += 2;
 
         const checkSide = (side) => {
           if (edgeTouchesBoxes(ob, side, wallBoxes)) { stats.openingWallSidesSkipped++; return 'wall'; }
@@ -3203,70 +3363,90 @@
         };
         const sTop = checkSide('top'), sBot = checkSide('bottom'), sLeft = checkSide('left'), sRight = checkSide('right');
 
-        let hBars = 0, vBars = 0;
-        for (const off of [off1, off2]) {
-          if (sTop === 'slab') { recs.push(buildLineRecord({ x: x1, y: clampY(ob.maxY + off) }, { x: x2, y: clampY(ob.maxY + off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
-          if (sBot === 'slab') { recs.push(buildLineRecord({ x: x1, y: clampY(ob.minY - off) }, { x: x2, y: clampY(ob.minY - off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
-          if (sLeft === 'slab') { recs.push(buildLineRecord({ x: clampX(ob.minX - off), y: y1 }, { x: clampX(ob.minX - off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
-          if (sRight === 'slab') { recs.push(buildLineRecord({ x: clampX(ob.maxX + off), y: y1 }, { x: clampX(ob.maxX + off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
-        }
+        // Priority #1: Compute each trimmer side's opening-free concrete span across BOTH parallel offsets (off1 & off2)
+        // so both bars on a side share the exact same opening-free length (0.00 mm drawn-vs-BOQ discrepancy!)
+        let hBars = 0, vBars = 0, lastHBar = null, lastVBar = null;
+        const emitSidePair = (isH, pos1, pos2, refPos, targetLen, sideLabel) => {
+          const sp1 = getSlabSpanAtLine(isH, pos1, refPos, true);
+          const sp2 = getSlabSpanAtLine(isH, pos2, refPos, true);
+          const minB = Math.max(sp1.minB, sp2.minB), maxB = Math.min(sp1.maxB, sp2.maxB);
+          if (maxB - minB < 300) return null;
+          const fit = fitBarToTargetLength(refPos, targetLen, minB, maxB, false, false);
+          if (fit.actualLen < 300) return null;
+          for (const pos of [pos1, pos2]) {
+            if (isH && segIntersectsAnyOpening(fit.p0, pos, fit.p1, pos, 2.0)) return null;
+            if (!isH && segIntersectsAnyOpening(pos, fit.p0, pos, fit.p1, 2.0)) return null;
+          }
+          for (const pos of [pos1, pos2]) {
+            if (isH) recs.push(buildLineRecord({ x: fit.p0, y: pos }, { x: fit.p1, y: pos }, zRef, L_OPN, allocHandle, modelSpaceHandle));
+            else recs.push(buildLineRecord({ x: pos, y: fit.p0 }, { x: pos, y: fit.p1 }, zRef, L_OPN, allocHandle, modelSpaceHandle));
+            stats.barsCheckedInSlab++;
+          }
+          boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} (${sideLabel})`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: fit.actualLen, distWidthMm: Math.round(isH ? ob.w : ob.h), count: 2, totalM: Number(((2 * fit.actualLen) / 1000).toFixed(2)) });
+          return { mid: (fit.p0 + fit.p1) / 2, pos: pos2, span: fit.p1 - fit.p0, len: fit.actualLen };
+        };
+
+        if (sTop === 'slab') { const r = emitSidePair(true, clampY(ob.maxY + off1), clampY(ob.maxY + off2), ob.cx, targetH, 'Horiz Top'); if (r) { hBars += 2; lastHBar = r; } }
+        if (sBot === 'slab') { const r = emitSidePair(true, clampY(ob.minY - off1), clampY(ob.minY - off2), ob.cx, targetH, 'Horiz Bot'); if (r) { hBars += 2; lastHBar = r; } }
+        if (sLeft === 'slab') { const r = emitSidePair(false, clampX(ob.minX - off1), clampX(ob.minX - off2), ob.cy, targetV, 'Vert Left'); if (r) { vBars += 2; lastVBar = r; } }
+        if (sRight === 'slab') { const r = emitSidePair(false, clampX(ob.maxX + off1), clampX(ob.maxX + off2), ob.cy, targetV, 'Vert Right'); if (r) { vBars += 2; lastVBar = r; } }
+
         stats.openingTrimmerBars += (hBars + vBars);
         stats.openingsTrimmed++;
 
         // Straddle label on one active trimmer side (2T12-TRIM above bar, L=XXXX below bar)
-        if (sTop === 'slab') placeStraddleLabel((x1 + x2) / 2, clampY(ob.maxY + off2), false, x2 - x1, `2T${trimDia}-TRIM`, `L=${lenH}`, trimTextH);
-        else if (sBot === 'slab') placeStraddleLabel((x1 + x2) / 2, clampY(ob.minY - off2), false, x2 - x1, `2T${trimDia}-TRIM`, `L=${lenH}`, trimTextH);
-        else if (sLeft === 'slab') placeStraddleLabel(clampX(ob.minX - off2), (y1 + y2) / 2, true, y2 - y1, `2T${trimDia}-TRIM`, `L=${lenV}`, trimTextH);
-        else if (sRight === 'slab') placeStraddleLabel(clampX(ob.maxX + off2), (y1 + y2) / 2, true, y2 - y1, `2T${trimDia}-TRIM`, `L=${lenV}`, trimTextH);
-
-        if (hBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Horiz`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenH, distWidthMm: Math.round(ob.w), count: hBars, totalM: Number(((hBars * lenH) / 1000).toFixed(2)) });
-        if (vBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Vert`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenV, distWidthMm: Math.round(ob.h), count: vBars, totalM: Number(((vBars * lenV) / 1000).toFixed(2)) });
+        if (lastHBar) placeStraddleLabel(lastHBar.mid, lastHBar.pos, false, lastHBar.span, `2T${trimDia}-TRIM`, `L=${lastHBar.len}`, trimTextH);
+        else if (lastVBar) placeStraddleLabel(lastVBar.pos, lastVBar.mid, true, lastVBar.span, `2T${trimDia}-TRIM`, `L=${lastVBar.len}`, trimTextH);
 
         // Size Class 3: Large openings (> 2.0 x 2.0 m) -> Top additional bars PERPENDICULAR to each SLAB side
-        // Bar length ALWAYS 2500 mm (2.5 m); distribution width = opening side length perpendicular to bar; yellow dot at bar-dim intersection
+        // Bar length ALWAYS 2500 mm (2.5 m) unless bounded by slab edge or another opening; distribution width = opening side length
         if (isLargeOpening) {
           const addLargeOpeningPerp = (sideName) => {
             const isTop = sideName === 'top', isBot = sideName === 'bottom', isLeft = sideName === 'left';
             if (isTop || isBot) {
-              // Vertical bar (length 2500 mm) perpendicular to top/bottom edge, distributed horizontally across ob.w
-              const loSpanY = getSlabSpanAtLine(false, ob.cx, ob.cy);
-              const by0 = isTop ? Math.min(loSpanY.maxB, ob.maxY + cover) : Math.max(loSpanY.minB, ob.minY - cover);
+              const refY = isTop ? (ob.maxY + cover + 50) : (ob.minY - cover - 50);
+              const loSpanY = getSlabSpanAtLine(false, ob.cx, refY, true);
+              const by0 = isTop ? Math.max(loSpanY.minB, Math.min(loSpanY.maxB, ob.maxY + cover)) : Math.max(loSpanY.minB, Math.min(loSpanY.maxB, ob.minY - cover));
               const by1 = isTop ? Math.min(loSpanY.maxB, by0 + largePerpLen) : Math.max(loSpanY.minB, by0 - largePerpLen);
               const actualOpnPerp = Math.round(Math.abs(by1 - by0));
+              if (actualOpnPerp < 300 || segIntersectsAnyOpening(ob.cx, by0, ob.cx, by1, 2.0)) return;
               const bx = ob.cx;
-              const dimY = (by0 + by1) / 2;
+              const resLoDim = resolveOpeningFreeDim(false, (by0 + by1) / 2, ob.minX, ob.maxX, by0, by1, bx);
+              const dimY = resLoDim.dimPos;
               recs.push(buildRebarPolylineRecord([{ x: bx, y: by0 }, { x: bx, y: by1 }], zRef, L_TOP, allocHandle, modelSpaceHandle));
               recs.push(buildLinearDimensionRecord(
-                { x: ob.minX, y: by0 }, { x: ob.maxX, y: by0 }, { x: ob.maxX, y: dimY }, { x: bx, y: dimY + 105 },
-                0.0, ob.w, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+                { x: resLoDim.d1, y: by0 }, { x: resLoDim.d2, y: by0 }, { x: resLoDim.d2, y: dimY }, { x: (resLoDim.d1 + resLoDim.d2) / 2, y: dimY + 105 },
+                0.0, resLoDim.d2 - resLoDim.d1, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
               ));
-              registerDimTextBox(bx, dimY + 105, ob.w, false, 125);
+              registerDimTextBox((resLoDim.d1 + resLoDim.d2) / 2, dimY + 105, resLoDim.d2 - resLoDim.d1, false, 125);
               for (const r of buildRebarDotRecords(bx, dimY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
               placeStraddleLabel(bx, isTop ? (dimY + 450) : (dimY - 450), true, actualOpnPerp, calloutStr, `L=${actualOpnPerp}`, barTextH);
-              const cnt = Math.max(2, Math.ceil(ob.w / spc) + 1);
+              const cnt = Math.max(2, Math.ceil((resLoDim.d2 - resLoDim.d1) / spc) + 1);
               stats.openingLargePerpBarGroups++;
               stats.barsCheckedInSlab++;
-              boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: actualOpnPerp, distWidthMm: Math.round(ob.w), count: cnt, totalM: Number(((cnt * actualOpnPerp) / 1000).toFixed(2)) });
+              boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: actualOpnPerp, distWidthMm: Math.round(resLoDim.d2 - resLoDim.d1), count: cnt, totalM: Number(((cnt * actualOpnPerp) / 1000).toFixed(2)) });
             } else {
-              // Horizontal bar (length 2500 mm) perpendicular to left/right edge, distributed vertically across ob.h
-              const loSpanX = getSlabSpanAtLine(true, ob.cy, ob.cx);
-              const bx0 = isLeft ? Math.max(loSpanX.minB, ob.minX - cover) : Math.min(loSpanX.maxB, ob.maxX + cover);
+              const refX = isLeft ? (ob.minX - cover - 50) : (ob.maxX + cover + 50);
+              const loSpanX = getSlabSpanAtLine(true, ob.cy, refX, true);
+              const bx0 = isLeft ? Math.max(loSpanX.minB, Math.min(loSpanX.maxB, ob.minX - cover)) : Math.max(loSpanX.minB, Math.min(loSpanX.maxB, ob.maxX + cover));
               const bx1 = isLeft ? Math.max(loSpanX.minB, bx0 - largePerpLen) : Math.min(loSpanX.maxB, bx0 + largePerpLen);
               const actualOpnPerp = Math.round(Math.abs(bx1 - bx0));
+              if (actualOpnPerp < 300 || segIntersectsAnyOpening(bx0, ob.cy, bx1, ob.cy, 2.0)) return;
               const by = ob.cy;
-              const dimX = (bx0 + bx1) / 2;
+              const resLoDim = resolveOpeningFreeDim(true, (bx0 + bx1) / 2, ob.minY, ob.maxY, bx0, bx1, by);
+              const dimX = resLoDim.dimPos;
               recs.push(buildRebarPolylineRecord([{ x: bx0, y: by }, { x: bx1, y: by }], zRef, L_TOP, allocHandle, modelSpaceHandle));
               recs.push(buildLinearDimensionRecord(
-                { x: bx0, y: ob.minY }, { x: bx0, y: ob.maxY }, { x: dimX, y: ob.maxY }, { x: dimX - 105, y: by },
-                90.0, ob.h, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+                { x: bx0, y: resLoDim.d1 }, { x: bx0, y: resLoDim.d2 }, { x: dimX, y: resLoDim.d2 }, { x: dimX - 105, y: (resLoDim.d1 + resLoDim.d2) / 2 },
+                90.0, resLoDim.d2 - resLoDim.d1, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
               ));
-              registerDimTextBox(dimX - 105, by, ob.h, true, 125);
+              registerDimTextBox(dimX - 105, (resLoDim.d1 + resLoDim.d2) / 2, resLoDim.d2 - resLoDim.d1, true, 125);
               for (const r of buildRebarDotRecords(dimX, by, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
               placeStraddleLabel(isLeft ? (dimX - 450) : (dimX + 450), by, false, actualOpnPerp, calloutStr, `L=${actualOpnPerp}`, barTextH);
-              const cnt = Math.max(2, Math.ceil(ob.h / spc) + 1);
+              const cnt = Math.max(2, Math.ceil((resLoDim.d2 - resLoDim.d1) / spc) + 1);
               stats.openingLargePerpBarGroups++;
               stats.barsCheckedInSlab++;
-              boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: actualOpnPerp, distWidthMm: Math.round(ob.h), count: cnt, totalM: Number(((cnt * actualOpnPerp) / 1000).toFixed(2)) });
+              boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: actualOpnPerp, distWidthMm: Math.round(resLoDim.d2 - resLoDim.d1), count: cnt, totalM: Number(((cnt * actualOpnPerp) / 1000).toFixed(2)) });
             }
           };
           if (sTop === 'slab') addLargeOpeningPerp('top');
@@ -3311,6 +3491,7 @@
           const drawnPerp = Math.max(1200, targetPerp - hookLeg);
           const y0 = Math.max(wSpanV.minB, Math.min(wSpanV.maxB, wb.cy));
           const y1 = goUp ? Math.min(wSpanV.maxB, y0 + drawnPerp) : Math.max(wSpanV.minB, y0 - drawnPerp);
+          if (Math.abs(y1 - y0) >= 400) {
           const actualPerp = Math.round(Math.abs(y1 - y0) + hookLeg);
           const wBarX = Math.min(wb.cx, getSlabSpanAtLine(true, y0, wb.cx).maxB - hookLeg - 25.0);
           const ptsP = buildHookedBarPoints(wBarX, y0, wBarX, y1, true, false, hookLeg);
@@ -3322,6 +3503,7 @@
           stats.barsCheckedInSlab++;
           const perpCnt = Math.max(2, Math.ceil(wb.w / spc) + 1);
           boq.push({ mark: nextMark('WN'), element: `Wall ${wi + 1} Perp`, callout: calloutStr, dia, spc, lengthMm: actualPerp, distWidthMm: Math.round(wb.w), count: perpCnt, totalM: Number(((perpCnt * actualPerp) / 1000).toFixed(2)) });
+          }
         } else {
           const px = clampX(wb.minX - 200);
           const wSpanV = getSlabSpanAtLine(false, px, wb.cy);
@@ -3345,6 +3527,7 @@
           const drawnPerp = Math.max(1200, targetPerp - hookLeg);
           const x0 = Math.max(wSpanH.minB, Math.min(wSpanH.maxB, wb.cx));
           const x1 = goRight ? Math.min(wSpanH.maxB, x0 + drawnPerp) : Math.max(wSpanH.minB, x0 - drawnPerp);
+          if (Math.abs(x1 - x0) >= 400) {
           const actualPerp = Math.round(Math.abs(x1 - x0) + hookLeg);
           const wBarY = Math.max(wb.cy, getSlabSpanAtLine(false, x0, wb.cy).minB + hookLeg + 25.0);
           const ptsP = buildHookedBarPoints(x0, wBarY, x1, wBarY, true, false, hookLeg);
@@ -3356,6 +3539,7 @@
           stats.hookedBars++;
           const perpCnt = Math.max(2, Math.ceil(wb.h / spc) + 1);
           boq.push({ mark: nextMark('WN'), element: `Wall ${wi + 1} Perp`, callout: calloutStr, dia, spc, lengthMm: actualPerp, distWidthMm: Math.round(wb.h), count: perpCnt, totalM: Number(((perpCnt * actualPerp) / 1000).toFixed(2)) });
+          }
         }
       }
     }
@@ -4427,11 +4611,12 @@
       ...wallJunc.walls.flatMap(w => w.trimmedRects)
     ];
 
-    // Permanent Skill: GA Beam-to-Beam Intersection Analysis (supporting vs supported beams across whole plan)
+    // Permanent Skill (Rev 12): GA Filleted Beam-to-Beam Junction Solver (whole-plan scan)
     const beamBeamInfo = (opts.trimBeamsAtSupports && opts.trimBeamBeamIntersections !== false && uniqueBeamPolys.size > 1)
-      ? analyzeBeamBeamIntersections(uniqueBeamPolys)
-      : { byKey: new Map(), junctionsFound: 0, junctions: [] };
+      ? analyzeBeamBeamIntersections(uniqueBeamPolys, supportObstacles)
+      : { byKey: new Map(), filletedByKey: new Map(), filletedComponents: 0, junctionsFound: 0, junctions: [] };
     const beamBBoxByKey = [...uniqueBeamPolys.entries()].map(([key, v]) => ({ key, bbox: polyBBox2D(v.pts) }));
+    const emittedFilletedBeamKeys = new Set();
 
     // Determine entity deletions, additions, and target layers
     const deletedReasons = {
@@ -4447,6 +4632,7 @@
       trimmedBeamEntities: 0,
       trimmedBeamSegments: 0,
       beamBeamJunctionsFound: beamBeamInfo.junctionsFound,
+      beamBeamFilleted: beamBeamInfo.junctionsFound,
       beamBeamTrimmedEntities: 0,
       beamBeamTrimmedSegments: 0,
       wallJunctionsFound: wallJunc.totalJunctions,
@@ -4688,7 +4874,32 @@
           const sPts = (rawSPts.length === 5 && Math.hypot(rawSPts[4].x - rawSPts[0].x, rawSPts[4].y - rawSPts[0].y) < 1.0) ? rawSPts.slice(0, 4) : rawSPts;
           if (sPts.length === 4) {
           const zMm = opts.flattenZToZero ? 0 : e.elevation * scaleFactor;
-          const bbObs = beamBeamInfo.byKey.get(polyFootprintKey(sPts)) || [];
+          const bKey = polyFootprintKey(sPts);
+          const fInfo = beamBeamInfo.filletedByKey.get(bKey);
+          if (fInfo) {
+            if (fInfo.mergedAway) {
+              deletedReasons.trimmedInteriorBeamFaces++;
+              revStats.beamBeamTrimmedEntities++;
+              continue;
+            }
+            const emitId = `${bKey}@${Math.round(zMm)}`;
+            if (!emittedFilletedBeamKeys.has(emitId)) {
+              emittedFilletedBeamKeys.add(emitId);
+              for (const mp of fInfo.polys) {
+                outEntityRecords.push(buildClosedLwPolylineRecord(mp, zMm, targetName, allocHandle, modelSpaceHandle));
+                trimmedBeamPolys.push({ pts: mp, bbox: polyBBox2D(mp) });
+                updateOutBBox(mp, zMm);
+              }
+              revStats.trimmedBeamEntities++;
+              revStats.beamBeamTrimmedEntities++;
+              preservedCount++;
+              modifiedCount++;
+            } else {
+              deletedReasons.trimmedInteriorBeamFaces++;
+            }
+            continue;
+          }
+          const bbObs = beamBeamInfo.byKey.get(bKey) || [];
           const allBeamObs = bbObs.length > 0 ? [...supportObstacles, ...bbObs] : supportObstacles;
           const trimRes = allBeamObs.length > 0 ? computeTrimmedBeamRects(sPts, allBeamObs) : { trimmed: false };
           if (trimRes.trimmed) {
