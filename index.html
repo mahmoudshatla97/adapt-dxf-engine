@@ -2270,12 +2270,14 @@
   }
 
   // Build straight or hooked bar points (hook = 140 mm leg + 25x25 mm 45-deg chamfer bend, exact from SAMPLE.dxf)
-  function buildHookedBarPoints(x1, y1, x2, y2, hookStart, hookEnd, hookLeg, hookSign) {
+  // Permanent Rule (Rev 10): Horizontal bars ALWAYS hook DOWNWARD (-Y); Vertical bars ALWAYS hook to the RIGHT (+X).
+  function buildHookedBarPoints(x1, y1, x2, y2, hookStart, hookEnd, hookLeg) {
     const dx = x2 - x1, dy = y2 - y1;
     const len = Math.hypot(dx, dy);
     if (len < 100) return [{ x: x1, y: y1 }, { x: x2, y: y2 }];
     const ux = dx / len, uy = dy / len;
-    const nx = -uy * (hookSign || 1), ny = ux * (hookSign || 1);
+    const nx = (Math.abs(dy) <= Math.abs(dx)) ? 0.0 : 1.0;
+    const ny = (Math.abs(dy) <= Math.abs(dx)) ? -1.0 : 0.0;
     const ch = 25.0; // 25x25 mm chamfer (35.36 mm diagonal, exact from SAMPLE.dxf)
     const leg = hookLeg || 140.0;
     const pts = [];
@@ -2490,6 +2492,7 @@
       leadersDrawn: 0, labelBoxes: [],
       dropBoundaryGoverned: 0, codeLengthGoverned: 0,
       barsCheckedInSlab: 0, barsCorrectedToSlab: 0,
+      beamOnColAffectedCols: 0, beamOnColSplitBars: 0, beamOnColDetails: [],
       roundingStepMm: roundStep,
       hookLegMm: hookLeg,
       barDiaMm: dia, barSpacingMm: spc,
@@ -2840,6 +2843,21 @@
     //        Horizontal bar -> VERTICAL dimension line; Vertical bar -> HORIZONTAL dimension line
     //    - Yellow dot indicator placed EXACTLY at intersection of bar and its distribution dimension line
     // =========================================================================
+    // Permanent Skill (Rev 10): Detect any beam sitting on / passing over a column in a given bar direction
+    const findBeamOnColumn = (cb, isVertBar) => {
+      for (const bm of (beams || [])) {
+        const b = bm.bbox;
+        if (isVertBar) {
+          if (b.h > b.w && b.minX <= cb.maxX + 50 && b.maxX >= cb.minX - 50 && b.minY <= cb.maxY + 200 && b.maxY >= cb.minY - 200) return b;
+        } else {
+          if (b.w > b.h && b.minY <= cb.maxY + 50 && b.maxY >= cb.minY - 50 && b.minX <= cb.maxX + 200 && b.maxX >= cb.minX - 200) return b;
+        }
+      }
+      return null;
+    };
+
+    const beamOnColSet = new Set();
+
     if (opts.rebarIncludeCols && cols.length > 0) {
       stats.distDimsDrawn = 0;
       for (let ci = 0; ci < cols.length; ci++) {
@@ -2909,31 +2927,75 @@
         const distWY = dY2 - dY1;
         const cntX = Math.max(2, Math.ceil(distWY / spc) + 1);
 
-        const barYx = cb.cy; // EXACTLY on column horizontal centerline (offset = 0!)
-        const hookSignX = chooseInwardHookSign(xStart, barYx, xEnd, barYx, nearL, nearR, nearU ? -1 : 1);
-        const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg, hookSignX);
-        recs.push(buildRebarPolylineRecord(ptsX, zRef, L_TOP, allocHandle, modelSpaceHandle));
+        // Rev 10 Beam-on-Column Skill (X-dir): if a horizontal beam sits on this column, split bars onto BOTH SIDES of the beam!
+        const hBeamOnCol = findBeamOnColumn(cb, false);
+        const emitHorizColBar = (barYRaw, sY1, sY2, sideSuffix) => {
+          const spY = getSlabSpanAtLine(false, cb.cx, barYRaw);
+          let barY = Math.max(spY.minB, Math.min(spY.maxB, barYRaw));
+          if (nearL || nearR) barY = Math.max(barY, spY.minB + hookLeg + 25.0); // Keep downward hook strictly inside slab!
+          const spX = getSlabSpanAtLine(true, barY, cb.cx);
+          const fitSideX = fitBarToTargetLength(cb.cx, actualLenX, spX.minB, spX.maxB, nearL, nearR);
+          const sx0 = fitSideX.p0, sx1 = fitSideX.p1, sLen = fitSideX.actualLen;
+          const sDist = Math.max(100, sY2 - sY1);
+          const sCnt = Math.max(2, Math.ceil(sDist / spc) + 1);
+          const ptsSide = buildHookedBarPoints(sx0, barY, sx1, barY, nearL, nearR, hookLeg);
+          recs.push(buildRebarPolylineRecord(ptsSide, zRef, L_TOP, allocHandle, modelSpaceHandle));
+          const prefDX = nearR ? (cb.minX - 420) : (cb.maxX + 420);
+          const dXPos = Math.max(sx0 + 180, Math.min(sx1 - 180, Math.max(spX.minB, Math.min(spX.maxB, prefDX))));
+          const dXTxtPt = { x: dXPos - 105, y: (sY1 + sY2) / 2 };
+          recs.push(buildLinearDimensionRecord(
+            { x: cb.cx, y: sY1 }, { x: cb.cx, y: sY2 }, { x: dXPos, y: sY2 }, dXTxtPt,
+            90.0, sDist, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+          ));
+          registerDimTextBox(dXTxtPt.x, dXTxtPt.y, sDist, true, 125);
+          stats.distDimsDrawn++;
+          for (const r of buildRebarDotRecords(dXPos, barY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          colAvoidBoxes.push({ minX: dXPos - 95, maxX: dXPos + 95, minY: barY - 95, maxY: barY + 95 });
+          const lblAX = (!nearR && (dXPos + 550 < sx1 - 250)) ? (dXPos + 550) : ((dXPos - 550 > sx0 + 250) ? (dXPos - 550) : (sx0 + sx1) / 2);
+          placeStraddleLabel(lblAX, barY, false, Math.abs(sx1 - sx0), calloutStr, `L=${sLen}`, barTextH);
+          stats.colBarsDrawn++;
+          if (nearL || nearR) stats.hookedBars++;
+          boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) X${sideSuffix}`, callout: calloutStr, dia, spc, lengthMm: sLen, distWidthMm: Math.round(sDist), count: sCnt, totalM: Number(((sCnt * sLen) / 1000).toFixed(2)) });
+          return { barY, dXPos, sLen };
+        };
 
-        // Vertical distribution dimension line at x = dimXPos, guaranteed to intersect the horizontal bar!
-        const prefDimX = nearR ? (cb.minX - 420) : (cb.maxX + 420);
-        const dimXPos = Math.max(xStart + 180, Math.min(xEnd - 180, Math.max(spanX.minB, Math.min(spanX.maxB, prefDimX))));
-        const dimXTextPt = { x: dimXPos - 105, y: (dY1 + dY2) / 2 };
-        recs.push(buildLinearDimensionRecord(
-          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, dimXTextPt,
-          90.0, distWY, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
-        ));
-        registerDimTextBox(dimXTextPt.x, dimXTextPt.y, distWY, true, 125);
-        stats.distDimsDrawn++;
-
-        // Yellow dot indicator EXACTLY at intersection of horizontal bar (y = barYx) and vertical dim line (x = dimXPos)!
-        const dotX_barX = dimXPos, dotY_barX = barYx;
-        for (const r of buildRebarDotRecords(dotX_barX, dotY_barX, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-        colAvoidBoxes.push({ minX: dotX_barX - 95, maxX: dotX_barX + 95, minY: dotY_barX - 95, maxY: dotY_barX + 95 });
-        const lblAnchorX = (!nearR && (dimXPos + 550 < xEnd - 250)) ? (dimXPos + 550) : ((dimXPos - 550 > xStart + 250) ? (dimXPos - 550) : (xStart + xEnd) / 2);
-        placeStraddleLabel(lblAnchorX, barYx, false, Math.abs(xEnd - xStart), calloutStr, `L=${actualLenX}`, barTextH);
-        stats.colBarsDrawn++;
-        if (nearL || nearR) stats.hookedBars++;
-        boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
+        let barYx = cb.cy, dimXPos = cb.maxX + 420, dotX_barX = dimXPos, dotY_barX = barYx;
+        if (hBeamOnCol) {
+          beamOnColSet.add(ci + 1);
+          const botEnd = Math.min(dY2, hBeamOnCol.minY - 50);
+          const topStart = Math.max(dY1, hBeamOnCol.maxY + 50);
+          const sides = [];
+          if (botEnd - dY1 >= 150) sides.push({ s1: dY1, s2: botEnd, pos: (dY1 + botEnd) / 2, tag: '-Bot' });
+          if (dY2 - topStart >= 150) sides.push({ s1: topStart, s2: dY2, pos: (topStart + dY2) / 2, tag: '-Top' });
+          for (const sd of sides) {
+            const r = emitHorizColBar(sd.pos, sd.s1, sd.s2, sd.tag);
+            barYx = r.barY; dimXPos = r.dXPos; dotX_barX = r.dXPos; dotY_barX = r.barY;
+            stats.beamOnColSplitBars++;
+          }
+          stats.beamOnColDetails.push({ colIndex: ci + 1, dir: 'X', beamWidthMm: Math.round(hBeamOnCol.h), sidesPlaced: sides.map(s => s.tag.slice(1)) });
+        } else {
+          // Standard single centered horizontal bar (with downward hook guaranteed inside slab!)
+          if (nearL || nearR) barYx = Math.max(cb.cy, spanY.minB + hookLeg + 25.0);
+          const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg);
+          recs.push(buildRebarPolylineRecord(ptsX, zRef, L_TOP, allocHandle, modelSpaceHandle));
+          const prefDimX = nearR ? (cb.minX - 420) : (cb.maxX + 420);
+          dimXPos = Math.max(xStart + 180, Math.min(xEnd - 180, Math.max(spanX.minB, Math.min(spanX.maxB, prefDimX))));
+          const dimXTextPt = { x: dimXPos - 105, y: (dY1 + dY2) / 2 };
+          recs.push(buildLinearDimensionRecord(
+            { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, dimXTextPt,
+            90.0, distWY, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+          ));
+          registerDimTextBox(dimXTextPt.x, dimXTextPt.y, distWY, true, 125);
+          stats.distDimsDrawn++;
+          dotX_barX = dimXPos; dotY_barX = barYx;
+          for (const r of buildRebarDotRecords(dotX_barX, dotY_barX, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          colAvoidBoxes.push({ minX: dotX_barX - 95, maxX: dotX_barX + 95, minY: dotY_barX - 95, maxY: dotY_barX + 95 });
+          const lblAnchorX = (!nearR && (dimXPos + 550 < xEnd - 250)) ? (dimXPos + 550) : ((dimXPos - 550 > xStart + 250) ? (dimXPos - 550) : (xStart + xEnd) / 2);
+          placeStraddleLabel(lblAnchorX, barYx, false, Math.abs(xEnd - xStart), calloutStr, `L=${actualLenX}`, barTextH);
+          stats.colBarsDrawn++;
+          if (nearL || nearR) stats.hookedBars++;
+          boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
+        }
 
         // --- Y-Direction (Vertical) Top Bar ---
         // Rev 9: If drop panel or thicker zone exists, stop at its boundary UNLESS ACI 318 code requires longer; always inside slab polygon!
@@ -2980,31 +3042,76 @@
         const distWX = dX2 - dX1;
         const cntY = Math.max(2, Math.ceil(distWX / spc) + 1);
 
-        const barXy = cb.cx; // EXACTLY on column vertical centerline (offset = 0!)
-        const hookSignY = chooseInwardHookSign(barXy, yStart, barXy, yEnd, nearD, nearU, nearR ? 1 : -1);
-        const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg, hookSignY);
-        recs.push(buildRebarPolylineRecord(ptsY, zRef, L_TOP, allocHandle, modelSpaceHandle));
+        // Rev 10 Beam-on-Column Skill (Y-dir): if a vertical beam sits on this column, split bars onto BOTH SIDES of the beam!
+        const vBeamOnCol = findBeamOnColumn(cb, true);
+        const emitVertColBar = (barXRaw, sX1, sX2, sideSuffix) => {
+          const spX = getSlabSpanAtLine(true, cb.cy, barXRaw);
+          let barX = Math.max(spX.minB, Math.min(spX.maxB, barXRaw));
+          if (nearD || nearU) barX = Math.min(barX, spX.maxB - hookLeg - 25.0); // Keep rightward hook strictly inside slab!
+          const spY = getSlabSpanAtLine(false, barX, cb.cy);
+          const fitSideY = fitBarToTargetLength(cb.cy, actualLenY, spY.minB, spY.maxB, nearD, nearU);
+          const sy0 = fitSideY.p0, sy1 = fitSideY.p1, sLen = fitSideY.actualLen;
+          const sDist = Math.max(100, sX2 - sX1);
+          const sCnt = Math.max(2, Math.ceil(sDist / spc) + 1);
+          const ptsSide = buildHookedBarPoints(barX, sy0, barX, sy1, nearD, nearU, hookLeg);
+          recs.push(buildRebarPolylineRecord(ptsSide, zRef, L_TOP, allocHandle, modelSpaceHandle));
+          const prefDY = nearU ? (cb.minY - 420) : (cb.maxY + 420);
+          const dYPos = Math.max(sy0 + 180, Math.min(sy1 - 180, Math.max(spY.minB, Math.min(spY.maxB, prefDY))));
+          const dYTxtPt = { x: (sX1 + sX2) / 2, y: dYPos + 105 };
+          recs.push(buildLinearDimensionRecord(
+            { x: sX1, y: cb.cy }, { x: sX2, y: cb.cy }, { x: sX2, y: dYPos }, dYTxtPt,
+            0.0, sDist, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+          ));
+          registerDimTextBox(dYTxtPt.x, dYTxtPt.y, sDist, false, 125);
+          stats.distDimsDrawn++;
+          for (const r of buildRebarDotRecords(barX, dYPos, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          colAvoidBoxes.push({ minX: barX - 95, maxX: barX + 95, minY: dYPos - 95, maxY: dYPos + 95 });
+          const lblAY = (!nearU && (dYPos + 550 < sy1 - 250)) ? (dYPos + 550) : ((dYPos - 550 > sy0 + 250) ? (dYPos - 550) : (sy0 + sy1) / 2);
+          placeStraddleLabel(barX, lblAY, true, Math.abs(sy1 - sy0), calloutStr, `L=${sLen}`, barTextH);
+          stats.colBarsDrawn++;
+          if (nearD || nearU) stats.hookedBars++;
+          boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) Y${sideSuffix}`, callout: calloutStr, dia, spc, lengthMm: sLen, distWidthMm: Math.round(sDist), count: sCnt, totalM: Number(((sCnt * sLen) / 1000).toFixed(2)) });
+          return { barX, dYPos, sLen };
+        };
 
-        // Horizontal distribution dimension line at y = dimYPos, guaranteed to intersect the vertical bar!
-        const prefDimY = nearU ? (cb.minY - 420) : (cb.maxY + 420);
-        const dimYPos = Math.max(yStart + 180, Math.min(yEnd - 180, Math.max(spanY.minB, Math.min(spanY.maxB, prefDimY))));
-        const dimYTextPt = { x: (dX1 + dX2) / 2, y: dimYPos + 105 };
-        recs.push(buildLinearDimensionRecord(
-          { x: dX1, y: cb.cy }, { x: dX2, y: cb.cy }, { x: dX2, y: dimYPos }, dimYTextPt,
-          0.0, distWX, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
-        ));
-        registerDimTextBox(dimYTextPt.x, dimYTextPt.y, distWX, false, 125);
-        stats.distDimsDrawn++;
-
-        // Yellow dot indicator EXACTLY at intersection of vertical bar (x = barXy) and horizontal dim line (y = dimYPos)!
-        const dotX_barY = barXy, dotY_barY = dimYPos;
-        for (const r of buildRebarDotRecords(dotX_barY, dotY_barY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-        colAvoidBoxes.push({ minX: dotX_barY - 95, maxX: dotX_barY + 95, minY: dotY_barY - 95, maxY: dotY_barY + 95 });
-        const lblAnchorY = (!nearU && (dimYPos + 550 < yEnd - 250)) ? (dimYPos + 550) : ((dimYPos - 550 > yStart + 250) ? (dimYPos - 550) : (yStart + yEnd) / 2);
-        placeStraddleLabel(barXy, lblAnchorY, true, Math.abs(yEnd - yStart), calloutStr, `L=${actualLenY}`, barTextH);
-        stats.colBarsDrawn++;
-        if (nearD || nearU) stats.hookedBars++;
-        boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) Y`, callout: calloutStr, dia, spc, lengthMm: actualLenY, distWidthMm: Math.round(distWX), count: cntY, totalM: Number(((cntY * actualLenY) / 1000).toFixed(2)) });
+        let barXy = cb.cx, dimYPos = cb.maxY + 420, dotX_barY = barXy, dotY_barY = dimYPos;
+        if (vBeamOnCol) {
+          beamOnColSet.add(ci + 1);
+          const leftEnd = Math.min(dX2, vBeamOnCol.minX - 50);
+          const rightStart = Math.max(dX1, vBeamOnCol.maxX + 50);
+          const sides = [];
+          if (leftEnd - dX1 >= 150) sides.push({ s1: dX1, s2: leftEnd, pos: (dX1 + leftEnd) / 2, tag: '-Left' });
+          if (dX2 - rightStart >= 150) sides.push({ s1: rightStart, s2: dX2, pos: (rightStart + dX2) / 2, tag: '-Right' });
+          for (const sd of sides) {
+            const r = emitVertColBar(sd.pos, sd.s1, sd.s2, sd.tag);
+            barXy = r.barX; dimYPos = r.dYPos; dotX_barY = r.barX; dotY_barY = r.dYPos;
+            stats.beamOnColSplitBars++;
+          }
+          stats.beamOnColDetails.push({ colIndex: ci + 1, dir: 'Y', beamWidthMm: Math.round(vBeamOnCol.w), sidesPlaced: sides.map(s => s.tag.slice(1)) });
+        } else {
+          // Standard single centered vertical bar (with rightward hook guaranteed inside slab!)
+          if (nearD || nearU) barXy = Math.min(cb.cx, spanX.maxB - hookLeg - 25.0);
+          const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg);
+          recs.push(buildRebarPolylineRecord(ptsY, zRef, L_TOP, allocHandle, modelSpaceHandle));
+          const prefDimY = nearU ? (cb.minY - 420) : (cb.maxY + 420);
+          dimYPos = Math.max(yStart + 180, Math.min(yEnd - 180, Math.max(spanY.minB, Math.min(spanY.maxB, prefDimY))));
+          const dimYTextPt = { x: (dX1 + dX2) / 2, y: dimYPos + 105 };
+          recs.push(buildLinearDimensionRecord(
+            { x: dX1, y: cb.cy }, { x: dX2, y: cb.cy }, { x: dX2, y: dimYPos }, dimYTextPt,
+            0.0, distWX, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
+          ));
+          registerDimTextBox(dimYTextPt.x, dimYTextPt.y, distWX, false, 125);
+          stats.distDimsDrawn++;
+          dotX_barY = barXy; dotY_barY = dimYPos;
+          for (const r of buildRebarDotRecords(dotX_barY, dotY_barY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          colAvoidBoxes.push({ minX: dotX_barY - 95, maxX: dotX_barY + 95, minY: dotY_barY - 95, maxY: dotY_barY + 95 });
+          const lblAnchorY = (!nearU && (dimYPos + 550 < yEnd - 250)) ? (dimYPos + 550) : ((dimYPos - 550 > yStart + 250) ? (dimYPos - 550) : (yStart + yEnd) / 2);
+          placeStraddleLabel(barXy, lblAnchorY, true, Math.abs(yEnd - yStart), calloutStr, `L=${actualLenY}`, barTextH);
+          stats.colBarsDrawn++;
+          if (nearD || nearU) stats.hookedBars++;
+          boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) Y`, callout: calloutStr, dia, spc, lengthMm: actualLenY, distWidthMm: Math.round(distWX), count: cntY, totalM: Number(((cntY * actualLenY) / 1000).toFixed(2)) });
+        }
+        stats.beamOnColAffectedCols = beamOnColSet.size;
 
         stats.columnDetails.push({
           colIndex: ci + 1, type: colType, hasDrop: !!drop, tAboveMm: tAbove, slabThickMm: slabThick,
@@ -3197,18 +3304,19 @@
 
           const wSpanV = getSlabSpanAtLine(false, wb.cx, wb.cy);
           const lnU = findClearSpan(wb, 'U'), lnD = findClearSpan(wb, 'D');
-          const goUp = lnU >= lnD;
+          const availUp = wSpanV.maxB - wb.cy, availDn = wb.cy - wSpanV.minB;
+          const goUp = (availUp < 800 && availDn >= 800) ? false : (availDn < 800 && availUp >= 800) ? true : (lnU >= lnD);
           const rawPerp = Math.max(1800, 0.30 * (goUp ? lnU : lnD) + wb.h / 2);
           const targetPerp = roundUpTo(rawPerp + hookLeg, roundStep);
           const drawnPerp = Math.max(1200, targetPerp - hookLeg);
           const y0 = Math.max(wSpanV.minB, Math.min(wSpanV.maxB, wb.cy));
           const y1 = goUp ? Math.min(wSpanV.maxB, y0 + drawnPerp) : Math.max(wSpanV.minB, y0 - drawnPerp);
           const actualPerp = Math.round(Math.abs(y1 - y0) + hookLeg);
-          const wHookSgn = chooseInwardHookSign(wb.cx, y0, wb.cx, y1, true, false, 1);
-          const ptsP = buildHookedBarPoints(wb.cx, y0, wb.cx, y1, true, false, hookLeg, wHookSgn);
+          const wBarX = Math.min(wb.cx, getSlabSpanAtLine(true, y0, wb.cx).maxB - hookLeg - 25.0);
+          const ptsP = buildHookedBarPoints(wBarX, y0, wBarX, y1, true, false, hookLeg);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
-          for (const r of buildRebarDotRecords(wb.cx, (y0 + y1) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          placeStraddleLabel(wb.cx, (y0 + y1) / 2, true, Math.abs(y1 - y0), calloutStr, `L=${actualPerp}`, barTextH);
+          for (const r of buildRebarDotRecords(wBarX, (y0 + y1) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          placeStraddleLabel(wBarX, (y0 + y1) / 2, true, Math.abs(y1 - y0), calloutStr, `L=${actualPerp}`, barTextH);
           stats.wallPerpBars++;
           stats.hookedBars++;
           stats.barsCheckedInSlab++;
@@ -3230,19 +3338,20 @@
 
           const wSpanH = getSlabSpanAtLine(true, wb.cy, wb.cx);
           const lnR = findClearSpan(wb, 'R'), lnL = findClearSpan(wb, 'L');
-          const goRight = lnR >= lnL;
+          const availR = wSpanH.maxB - wb.cx, availL = wb.cx - wSpanH.minB;
+          const goRight = (availR < 800 && availL >= 800) ? false : (availL < 800 && availR >= 800) ? true : (lnR >= lnL);
           const rawPerp = Math.max(1800, 0.30 * (goRight ? lnR : lnL) + wb.w / 2);
           const targetPerp = roundUpTo(rawPerp + hookLeg, roundStep);
           const drawnPerp = Math.max(1200, targetPerp - hookLeg);
           const x0 = Math.max(wSpanH.minB, Math.min(wSpanH.maxB, wb.cx));
           const x1 = goRight ? Math.min(wSpanH.maxB, x0 + drawnPerp) : Math.max(wSpanH.minB, x0 - drawnPerp);
           const actualPerp = Math.round(Math.abs(x1 - x0) + hookLeg);
-          const wHookSgn = chooseInwardHookSign(x0, wb.cy, x1, wb.cy, true, false, 1);
-          const ptsP = buildHookedBarPoints(x0, wb.cy, x1, wb.cy, true, false, hookLeg, wHookSgn);
+          const wBarY = Math.max(wb.cy, getSlabSpanAtLine(false, x0, wb.cy).minB + hookLeg + 25.0);
+          const ptsP = buildHookedBarPoints(x0, wBarY, x1, wBarY, true, false, hookLeg);
           stats.barsCheckedInSlab++;
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
-          for (const r of buildRebarDotRecords((x0 + x1) / 2, wb.cy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          placeStraddleLabel((x0 + x1) / 2, wb.cy, false, Math.abs(x1 - x0), calloutStr, `L=${actualPerp}`, barTextH);
+          for (const r of buildRebarDotRecords((x0 + x1) / 2, wBarY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+          placeStraddleLabel((x0 + x1) / 2, wBarY, false, Math.abs(x1 - x0), calloutStr, `L=${actualPerp}`, barTextH);
           stats.wallPerpBars++;
           stats.hookedBars++;
           const perpCnt = Math.max(2, Math.ceil(wb.h / spc) + 1);
