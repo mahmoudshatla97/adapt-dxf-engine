@@ -1403,8 +1403,9 @@
       formatWallAndBeamLabels: true,
       generateGaLayout: true,
       slabFcMpa: 35,
-      // Reinforcement (Rebar) Automation Options (Step 7, per SAMPLE.dxf / REBAR_RULES.md)
+      // Reinforcement (Rebar) Automation Options (Step 7, per SAMPLE.dxf / REBAR_RULES.md + ACI 318-19)
       generateRebar: false,
+      rebarOnlyOutput: true, // Separate standalone Reinforcement DXF (no GA text/dims/thickness annotations)
       rebarDia: 12,
       rebarSpacing: 200,
       rebarTrimmerDia: 12,
@@ -2276,15 +2277,17 @@
     return pts;
   }
 
-  // Main Reinforcement Generator — uses GA outputs (slab zones, columns, walls, openings, drop panels)
+  // Main Reinforcement Generator — ACI 318-19 Fig. 8.7.4.1.3a + SAMPLE.dxf + Beam-Side Opening Skip + Non-Overlapping Labels
   function generateReinforcementSuite(ctx, opts, allocHandle, modelSpaceHandle, styleName, dimStyleName) {
-    const { slabZones, mainSlabBBox, mainSlabThick, cols, walls, openings, drops, zRef } = ctx;
+    const { slabZones, mainSlabBBox, mainSlabThick, cols, walls, openings, beams, drops, zRef } = ctx;
     const dia = Math.max(8, Math.min(32, parseInt(opts.rebarDia, 10) || 12));
     const spc = Math.max(75, Math.min(400, parseInt(opts.rebarSpacing, 10) || 200));
     const trimDia = Math.max(8, Math.min(32, parseInt(opts.rebarTrimmerDia, 10) || dia));
     const hookLeg = Math.max(80, Math.min(300, parseFloat(opts.rebarHookLeg) || 140));
     const roundStep = Math.max(10, parseInt(opts.rebarRoundMm, 10) || 50);
     const cover = 50.0;
+    const barTextH = 150.0;  // Scaled down from 250 mm for crisp non-overlapping legibility
+    const trimTextH = 125.0; // Compact opening trimmer label height
 
     const L_TOP = 'ES- RFT-TOP';
     const L_TXT = 'ES- RFT-TOP-TEXT';
@@ -2292,18 +2295,20 @@
     const L_OPN = 'ES-SUR OPENINGS';
 
     const recs = [];
-    const boq = []; // { mark, element, callout, dia, spc, lengthMm, distWidthMm, count, totalM }
+    const boq = [];
     let markSeq = 1;
     const nextMark = (prefix) => `${prefix}${String(markSeq++).padStart(2, '0')}`;
 
     const stats = {
       interiorCols: 0, edgeCols: 0, cornerCols: 0,
       colBarsDrawn: 0, hookedBars: 0,
-      openingsTrimmed: 0, openingTrimmerBars: 0,
+      openingsTrimmed: 0, openingTrimmerBars: 0, openingBeamSidesSkipped: 0, openingSlabSidesTrimmed: 0,
       wallsReinforced: 0, wallParallelBars: 0, wallPerpBars: 0,
+      leadersDrawn: 0, labelBoxes: [],
       roundingStepMm: roundStep,
       hookLegMm: hookLeg,
       barDiaMm: dia, barSpacingMm: spc,
+      aci318Formula: 'c + 0.30*ln1 + 0.30*ln2 (ACI 318-19 Fig. 8.7.4.1.3a); distW = c2 + 6*t (exceeds ACI 318-19 8.4.2.2.3 c2+3h)',
       totalSteelM: 0,
       columnDetails: [],
       boq
@@ -2313,14 +2318,74 @@
     const clampX = (x) => Math.max(sb.minX + cover, Math.min(sb.maxX - cover, x));
     const clampY = (y) => Math.max(sb.minY + cover, Math.min(sb.maxY - cover, y));
 
-    // Helper: determine local slab/drop thickness above a point (cx, cy)
+    // Whole-sheet non-overlapping label placement registry (pre-seeded with column footprints)
+    const occupiedLabelBoxes = [];
+    const colAvoidBoxes = cols.map(c => ({ minX: c.bbox.minX - 60, maxX: c.bbox.maxX + 60, minY: c.bbox.minY - 60, maxY: c.bbox.maxY + 60 }));
+    const boxesCollide = (a, b) => a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY && a.maxY > b.minY;
+
+    // Place a 1-line or 2-line horizontal label without overlapping any other rebar label (adds short leader if shifted > 250 mm)
+    const placeNonOverlappingLabel = (anchorX, anchorY, prefX, prefY, line1, line2, textH) => {
+      const maxChars = Math.max(String(line1).length, String(line2 || '').length);
+      const boxW = maxChars * textH * 0.62 + 120;
+      const linePitch = textH * 1.42;
+      const boxH = (line2 ? linePitch * 2 : linePitch) + 80;
+
+      const makeBox = (lx, ly) => ({ minX: lx - 40, maxX: lx + boxW, minY: ly - 40, maxY: ly + boxH });
+      const offsets = [[0, 0]];
+      for (const r of [280, 560, 880, 1250, 1650, 2100, 2600, 3200]) {
+        for (const [dx, dy] of [[0, r], [0, -r], [r, 0], [-r, 0], [r, r], [-r, r], [r, -r], [-r, -r], [r * 1.4, 0], [-r * 1.4, 0]]) {
+          offsets.push([dx, dy]);
+        }
+      }
+
+      let chosenX = prefX, chosenY = prefY, chosenBox = makeBox(prefX, prefY);
+      // Pass 1: avoid both existing labels AND column boxes
+      let placed = false;
+      for (const [dx, dy] of offsets) {
+        const lx = Math.max(sb.minX + 80, Math.min(sb.maxX - boxW - 80, prefX + dx));
+        const ly = Math.max(sb.minY + 80, Math.min(sb.maxY - boxH - 80, prefY + dy));
+        const cand = makeBox(lx, ly);
+        if (!occupiedLabelBoxes.some(b => boxesCollide(cand, b)) && !colAvoidBoxes.some(b => boxesCollide(cand, b))) {
+          chosenX = lx; chosenY = ly; chosenBox = cand; placed = true; break;
+        }
+      }
+      // Pass 2: if tight, allow overlapping column box but NEVER another rebar label
+      if (!placed) {
+        for (const [dx, dy] of offsets) {
+          const lx = Math.max(sb.minX - 1500, Math.min(sb.maxX + 1200, prefX + dx));
+          const ly = Math.max(sb.minY - 1200, Math.min(sb.maxY + 1200, prefY + dy));
+          const cand = makeBox(lx, ly);
+          if (!occupiedLabelBoxes.some(b => boxesCollide(cand, b))) {
+            chosenX = lx; chosenY = ly; chosenBox = cand; placed = true; break;
+          }
+        }
+      }
+
+      occupiedLabelBoxes.push(chosenBox);
+      stats.labelBoxes.push({ ...chosenBox, text: line2 ? `${line1} / ${line2}` : line1 });
+
+      if (line2) {
+        recs.push(buildRebarTextRecord(chosenX, chosenY + linePitch, zRef, line1, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        recs.push(buildRebarTextRecord(chosenX, chosenY, zRef, line2, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
+      } else {
+        recs.push(buildRebarTextRecord(chosenX, chosenY, zRef, line1, 0, textH, L_TXT, styleName, allocHandle, modelSpaceHandle));
+      }
+
+      // Draw short clean leader line if label was displaced > 250 mm from anchor
+      const nearestX = Math.max(chosenBox.minX, Math.min(chosenBox.maxX, anchorX));
+      const nearestY = Math.max(chosenBox.minY, Math.min(chosenBox.maxY, anchorY));
+      if (Math.hypot(nearestX - anchorX, nearestY - anchorY) > 250) {
+        recs.push(buildLineRecord({ x: anchorX, y: anchorY }, { x: nearestX, y: nearestY }, zRef, L_DIM, allocHandle, modelSpaceHandle));
+        stats.leadersDrawn++;
+      }
+    };
+
     const getThicknessAbove = (cx, cy) => {
       for (const d of drops) {
         if (cx >= d.bbox.minX - 50 && cx <= d.bbox.maxX + 50 && cy >= d.bbox.minY - 50 && cy <= d.bbox.maxY + 50) {
           return { thick: d.thicknessMm || mainSlabThick || 250, drop: d };
         }
       }
-      // Check slab zones (pick smallest-area zone containing the point, or fallback to mainSlabThick)
       let bestZ = null;
       for (const sz of slabZones) {
         if (pointInPolygon2D(cx, cy, sz.pts)) {
@@ -2330,32 +2395,29 @@
       return { thick: (bestZ && bestZ.thick) || mainSlabThick || 250, drop: null };
     };
 
-    // Helper: find nearest structural support span in +/-X or +/-Y from (cx, cy)
-    const allSupports = [
-      ...cols.map(c => c.bbox),
-      ...walls.map(w => w.bbox)
-    ];
-    const findSpan = (cx, cy, dir) => {
+    // Find clear face-to-face span ln in +/-X or +/-Y from column bbox cb (ACI 318-19 Fig. 8.7.4.1.3a)
+    const allSupports = [...cols.map(c => c.bbox), ...walls.map(w => w.bbox)];
+    const findClearSpan = (cb, dir) => {
       let best = Infinity;
       const band = 2500;
       for (const sp of allSupports) {
-        if (Math.hypot(sp.cx - cx, sp.cy - cy) < 400) continue;
-        if (dir === 'L' && sp.cx < cx - 400 && Math.abs(sp.cy - cy) < Math.max(band, sp.h)) best = Math.min(best, cx - sp.cx);
-        else if (dir === 'R' && sp.cx > cx + 400 && Math.abs(sp.cy - cy) < Math.max(band, sp.h)) best = Math.min(best, sp.cx - cx);
-        else if (dir === 'D' && sp.cy < cy - 400 && Math.abs(sp.cx - cx) < Math.max(band, sp.w)) best = Math.min(best, cy - sp.cy);
-        else if (dir === 'U' && sp.cy > cy + 400 && Math.abs(sp.cx - cx) < Math.max(band, sp.w)) best = Math.min(best, sp.cy - cy);
+        if (Math.hypot(sp.cx - cb.cx, sp.cy - cb.cy) < 400) continue;
+        if (dir === 'L' && sp.maxX < cb.minX - 100 && Math.abs(sp.cy - cb.cy) < Math.max(band, sp.h)) best = Math.min(best, cb.minX - sp.maxX);
+        else if (dir === 'R' && sp.minX > cb.maxX + 100 && Math.abs(sp.cy - cb.cy) < Math.max(band, sp.h)) best = Math.min(best, sp.minX - cb.maxX);
+        else if (dir === 'D' && sp.maxY < cb.minY - 100 && Math.abs(sp.cx - cb.cx) < Math.max(band, sp.w)) best = Math.min(best, cb.minY - sp.maxY);
+        else if (dir === 'U' && sp.minY > cb.maxY + 100 && Math.abs(sp.cx - cb.cx) < Math.max(band, sp.w)) best = Math.min(best, sp.minY - cb.maxY);
       }
       if (!Number.isFinite(best)) {
-        if (dir === 'L') best = Math.max(500, cx - sb.minX);
-        else if (dir === 'R') best = Math.max(500, sb.maxX - cx);
-        else if (dir === 'D') best = Math.max(500, cy - sb.minY);
-        else best = Math.max(500, sb.maxY - cy);
+        if (dir === 'L') best = Math.max(300, cb.minX - sb.minX);
+        else if (dir === 'R') best = Math.max(300, sb.maxX - cb.maxX);
+        else if (dir === 'D') best = Math.max(300, cb.minY - sb.minY);
+        else best = Math.max(300, sb.maxY - cb.maxY);
       }
       return best;
     };
 
     // =========================================================================
-    // 1. TOP ADDITIONAL BARS OVER COLUMNS (Interior, Edge & Corner — Both X & Y)
+    // 1. TOP ADDITIONAL BARS OVER COLUMNS (ACI 318-19 Fig. 8.7.4.1.3a — Both X & Y)
     // =========================================================================
     if (opts.rebarIncludeCols && cols.length > 0) {
       for (let ci = 0; ci < cols.length; ci++) {
@@ -2363,7 +2425,6 @@
         const cb = col.bbox;
         const { thick: tAbove, drop } = getThicknessAbove(cb.cx, cb.cy);
 
-        // Edge detection: is a column face close to slab boundary?
         const edgeThreshX = Math.max(700, cb.w * 0.85);
         const edgeThreshY = Math.max(700, cb.h * 0.85);
         const nearL = (cb.minX - sb.minX) <= edgeThreshX;
@@ -2376,76 +2437,100 @@
         else if (colType === 'Edge') stats.edgeCols++;
         else stats.interiorCols++;
 
-        // --- X-Direction Top Bar ---
-        const spanL = findSpan(cb.cx, cb.cy, 'L');
-        const spanR = findSpan(cb.cx, cb.cy, 'R');
-        const rawLenX = drop ? drop.bbox.w : (spanL / 6 + spanR / 6);
-        const lenX = Math.max(roundNearest(cb.w + 600, roundStep), roundNearest(rawLenX, roundStep));
-        const xStart = nearL ? (sb.minX + cover) : clampX(drop ? drop.bbox.minX : (cb.cx - lenX / 2));
-        const xEnd = nearR ? (sb.maxX - cover) : clampX(drop ? drop.bbox.maxX : (cb.cx + lenX / 2));
+        const calloutStr = `T${dia}-${spc}-T`;
+
+        // --- X-Direction Top Bar (ACI 318-19: c + 0.30*lnL + 0.30*lnR; drop case = max(dropW, ACI)) ---
+        const lnL = findClearSpan(cb, 'L'), lnR = findClearSpan(cb, 'R');
+        const aciExtL = nearL ? (cb.minX - sb.minX - cover) : (0.30 * lnL);
+        const aciExtR = nearR ? (sb.maxX - cb.maxX - cover) : (0.30 * lnR);
+        const aciLenX = cb.w + aciExtL + aciExtR;
+        const useDropX = drop && drop.bbox.w >= aciLenX;
+        const xStart = nearL ? (sb.minX + cover) : clampX(useDropX ? drop.bbox.minX : (cb.minX - aciExtL));
+        const xEnd = nearR ? (sb.maxX - cover) : clampX(useDropX ? drop.bbox.maxX : (cb.maxX + aciExtR));
         const actualLenX = roundNearest(Math.abs(xEnd - xStart) + (nearL ? hookLeg : 0) + (nearR ? hookLeg : 0), roundStep);
-        const distWYRaw = cb.h + 6 * tAbove; // col width + 3*t each side
+        const distWYRaw = cb.h + 6 * tAbove;
         const distWY = Math.min(distWYRaw, clampY(cb.cy + distWYRaw / 2) - clampY(cb.cy - distWYRaw / 2));
         const cntX = Math.max(2, Math.ceil(distWY / spc) + 1);
 
-        const barYx = cb.cy + (nearU ? -180 : 180);
+        const barYx = cb.cy + (nearU ? -160 : 160);
         const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg, nearU ? -1 : 1);
         recs.push(buildRebarPolylineRecord(ptsX, zRef, L_TOP, allocHandle, modelSpaceHandle));
-        for (const r of buildRebarDotRecords((xStart + xEnd) / 2, barYx, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-        const calloutStr = `T${dia}-${spc}-T`;
-        const lblYx = nearU ? (barYx - 480) : (barYx + 120);
-        recs.push(buildRebarTextRecord((xStart + xEnd) / 2 - 600, lblYx + 320, zRef, calloutStr, 0, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
-        recs.push(buildRebarTextRecord((xStart + xEnd) / 2 - 600, lblYx, zRef, `L=${actualLenX}`, 0, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
-        // Distribution width dimension on ES- RFT-TOP-DIM
+        const dotXx = (xStart + xEnd) / 2;
+        for (const r of buildRebarDotRecords(dotXx, barYx, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+        placeNonOverlappingLabel(dotXx, barYx, dotXx - 450, nearU ? (barYx - 520) : (barYx + 160), calloutStr, `L=${actualLenX}`, barTextH);
         const dY1 = clampY(cb.cy - distWY / 2), dY2 = clampY(cb.cy + distWY / 2);
-        const dimXPos = clampX(nearR ? (cb.minX - 400) : (cb.maxX + 400));
+        const dimXPos = clampX(nearR ? (cb.minX - 420) : (cb.maxX + 420));
         recs.push(buildLinearDimensionRecord(
-          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, { x: dimXPos + 150, y: (dY1 + dY2) / 2 },
+          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, { x: dimXPos + 140, y: (dY1 + dY2) / 2 },
           90.0, dY2 - dY1, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
         ));
         stats.colBarsDrawn++;
         if (nearL || nearR) stats.hookedBars++;
-        const markX = nextMark('CT');
-        boq.push({ mark: markX, element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
+        boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
 
-        // --- Y-Direction Top Bar ---
-        const spanD = findSpan(cb.cx, cb.cy, 'D');
-        const spanU = findSpan(cb.cx, cb.cy, 'U');
-        const rawLenY = drop ? drop.bbox.h : (spanD / 6 + spanU / 6);
-        const lenY = Math.max(roundNearest(cb.h + 600, roundStep), roundNearest(rawLenY, roundStep));
-        const yStart = nearD ? (sb.minY + cover) : clampY(drop ? drop.bbox.minY : (cb.cy - lenY / 2));
-        const yEnd = nearU ? (sb.maxY - cover) : clampY(drop ? drop.bbox.maxY : (cb.cy + lenY / 2));
+        // --- Y-Direction Top Bar (ACI 318-19: c + 0.30*lnD + 0.30*lnU; drop case = max(dropH, ACI)) ---
+        const lnD = findClearSpan(cb, 'D'), lnU = findClearSpan(cb, 'U');
+        const aciExtD = nearD ? (cb.minY - sb.minY - cover) : (0.30 * lnD);
+        const aciExtU = nearU ? (sb.maxY - cb.maxY - cover) : (0.30 * lnU);
+        const aciLenY = cb.h + aciExtD + aciExtU;
+        const useDropY = drop && drop.bbox.h >= aciLenY;
+        const yStart = nearD ? (sb.minY + cover) : clampY(useDropY ? drop.bbox.minY : (cb.minY - aciExtD));
+        const yEnd = nearU ? (sb.maxY - cover) : clampY(useDropY ? drop.bbox.maxY : (cb.maxY + aciExtU));
         const actualLenY = roundNearest(Math.abs(yEnd - yStart) + (nearD ? hookLeg : 0) + (nearU ? hookLeg : 0), roundStep);
         const distWXRaw = cb.w + 6 * tAbove;
         const distWX = Math.min(distWXRaw, clampX(cb.cx + distWXRaw / 2) - clampX(cb.cx - distWXRaw / 2));
         const cntY = Math.max(2, Math.ceil(distWX / spc) + 1);
 
-        const barXy = cb.cx + (nearR ? -180 : 180);
+        const barXy = cb.cx + (nearR ? -160 : 160);
         const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg, nearR ? 1 : -1);
         recs.push(buildRebarPolylineRecord(ptsY, zRef, L_TOP, allocHandle, modelSpaceHandle));
-        for (const r of buildRebarDotRecords(barXy, (yStart + yEnd) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-        const lblXy = nearR ? (barXy - 500) : (barXy + 140);
-        recs.push(buildRebarTextRecord(lblXy, (yStart + yEnd) / 2 - 500, zRef, calloutStr, 90, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
-        recs.push(buildRebarTextRecord(lblXy + 340, (yStart + yEnd) / 2 - 500, zRef, `L=${actualLenY}`, 90, 250, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        const dotYy = (yStart + yEnd) / 2;
+        for (const r of buildRebarDotRecords(barXy, dotYy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
+        placeNonOverlappingLabel(barXy, dotYy, nearR ? (barXy - 1150) : (barXy + 180), dotYy - 160, calloutStr, `L=${actualLenY}`, barTextH);
         stats.colBarsDrawn++;
         if (nearD || nearU) stats.hookedBars++;
-        const markY = nextMark('CT');
-        boq.push({ mark: markY, element: `Col ${ci + 1} (${colType}) Y`, callout: calloutStr, dia, spc, lengthMm: actualLenY, distWidthMm: Math.round(distWX), count: cntY, totalM: Number(((cntY * actualLenY) / 1000).toFixed(2)) });
+        boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) Y`, callout: calloutStr, dia, spc, lengthMm: actualLenY, distWidthMm: Math.round(distWX), count: cntY, totalM: Number(((cntY * actualLenY) / 1000).toFixed(2)) });
 
         stats.columnDetails.push({
           colIndex: ci + 1, type: colType, hasDrop: !!drop, tAboveMm: tAbove,
-          lenX: actualLenX, distWY: Math.round(distWY), countX: cntX, hookX: nearL || nearR,
-          lenY: actualLenY, distWX: Math.round(distWX), countY: cntY, hookY: nearD || nearU
+          lnL: Math.round(lnL), lnR: Math.round(lnR), lnD: Math.round(lnD), lnU: Math.round(lnU),
+          lenX: actualLenX, distWY: Math.round(distWY), countX: cntX, hookX: nearL || nearR, aciGovX: !!drop && !useDropX,
+          lenY: actualLenY, distWX: Math.round(distWX), countY: cntY, hookY: nearD || nearU, aciGovY: !!drop && !useDropY
         });
       }
     }
 
     // =========================================================================
-    // 2. OPENING TRIMMER / CONSTRUCTION BARS (ES-SUR OPENINGS — 2 bars/edge, +1000mm ext)
+    // 2. OPENING TRIMMER BARS (ES-SUR OPENINGS — SKIP SIDES ADJACENT TO A BEAM!)
     // =========================================================================
+    const beamBoxes = (beams || []).map(b => b.bbox);
+    const isEdgeAdjacentToBeam = (ob, side) => {
+      const prox = 300.0; // Within 300 mm of opening edge
+      for (const bb of beamBoxes) {
+        if (side === 'left') {
+          const distX = Math.max(0, ob.minX - bb.maxX, bb.minX - ob.minX);
+          const ovY = Math.min(ob.maxY, bb.maxY) - Math.max(ob.minY, bb.minY);
+          if (distX <= prox && ovY >= ob.h * 0.40) return true;
+        } else if (side === 'right') {
+          const distX = Math.max(0, bb.minX - ob.maxX, ob.maxX - bb.maxX);
+          const ovY = Math.min(ob.maxY, bb.maxY) - Math.max(ob.minY, bb.minY);
+          if (distX <= prox && ovY >= ob.h * 0.40) return true;
+        } else if (side === 'top') {
+          const distY = Math.max(0, bb.minY - ob.maxY, ob.maxY - bb.maxY);
+          const ovX = Math.min(ob.maxX, bb.maxX) - Math.max(ob.minX, bb.minX);
+          if (distY <= prox && ovX >= ob.w * 0.40) return true;
+        } else if (side === 'bottom') {
+          const distY = Math.max(0, ob.minY - bb.maxY, bb.minY - ob.minY);
+          const ovX = Math.min(ob.maxX, bb.maxX) - Math.max(ob.minX, bb.minX);
+          if (distY <= prox && ovX >= ob.w * 0.40) return true;
+        }
+      }
+      return false;
+    };
+
     if (opts.rebarIncludeOpenings && openings.length > 0) {
-      const ext = 1000.0; // Exact from SAMPLE.dxf
-      const off1 = 140.0, off2 = 215.0; // Exact from SAMPLE.dxf (140 mm + 75 mm spacing)
+      const ext = 1000.0;
+      const off1 = 140.0, off2 = 215.0;
       for (let oi = 0; oi < openings.length; oi++) {
         const ob = openings[oi].bbox;
         const x1 = clampX(ob.minX - ext), x2 = clampX(ob.maxX + ext);
@@ -2453,20 +2538,29 @@
         const lenH = roundNearest(x2 - x1, roundStep);
         const lenV = roundNearest(y2 - y1, roundStep);
 
-        // Top & Bottom edges (2 parallel bars each)
+        const skipTop = isEdgeAdjacentToBeam(ob, 'top');
+        const skipBot = isEdgeAdjacentToBeam(ob, 'bottom');
+        const skipLeft = isEdgeAdjacentToBeam(ob, 'left');
+        const skipRight = isEdgeAdjacentToBeam(ob, 'right');
+
+        let hBars = 0, vBars = 0;
         for (const off of [off1, off2]) {
-          recs.push(buildLineRecord({ x: x1, y: clampY(ob.maxY + off) }, { x: x2, y: clampY(ob.maxY + off) }, zRef, L_OPN, allocHandle, modelSpaceHandle));
-          recs.push(buildLineRecord({ x: x1, y: clampY(ob.minY - off) }, { x: x2, y: clampY(ob.minY - off) }, zRef, L_OPN, allocHandle, modelSpaceHandle));
-          // Left & Right edges (2 parallel bars each)
-          recs.push(buildLineRecord({ x: clampX(ob.minX - off), y: y1 }, { x: clampX(ob.minX - off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle));
-          recs.push(buildLineRecord({ x: clampX(ob.maxX + off), y: y1 }, { x: clampX(ob.maxX + off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle));
-          stats.openingTrimmerBars += 4;
+          if (!skipTop) { recs.push(buildLineRecord({ x: x1, y: clampY(ob.maxY + off) }, { x: x2, y: clampY(ob.maxY + off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
+          if (!skipBot) { recs.push(buildLineRecord({ x: x1, y: clampY(ob.minY - off) }, { x: x2, y: clampY(ob.minY - off) }, zRef, L_OPN, allocHandle, modelSpaceHandle)); hBars++; }
+          if (!skipLeft) { recs.push(buildLineRecord({ x: clampX(ob.minX - off), y: y1 }, { x: clampX(ob.minX - off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
+          if (!skipRight) { recs.push(buildLineRecord({ x: clampX(ob.maxX + off), y: y1 }, { x: clampX(ob.maxX + off), y: y2 }, zRef, L_OPN, allocHandle, modelSpaceHandle)); vBars++; }
         }
-        recs.push(buildRebarTextRecord(ob.cx - 450, clampY(ob.maxY + off2 + 120), zRef, `2T${trimDia}-TRIM L=${lenH}`, 0, 200, L_TXT, styleName, allocHandle, modelSpaceHandle));
+        const skippedHere = (skipTop ? 1 : 0) + (skipBot ? 1 : 0) + (skipLeft ? 1 : 0) + (skipRight ? 1 : 0);
+        stats.openingBeamSidesSkipped += skippedHere;
+        stats.openingSlabSidesTrimmed += (4 - skippedHere);
+        stats.openingTrimmerBars += (hBars + vBars);
         stats.openingsTrimmed++;
 
-        boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Horiz`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenH, distWidthMm: Math.round(ob.w), count: 4, totalM: Number(((4 * lenH) / 1000).toFixed(2)) });
-        boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Vert`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenV, distWidthMm: Math.round(ob.h), count: 4, totalM: Number(((4 * lenV) / 1000).toFixed(2)) });
+        if (hBars > 0 || vBars > 0) {
+          placeNonOverlappingLabel(ob.cx, ob.maxY + off2, ob.cx - 420, clampY(ob.maxY + off2 + 110), `2T${trimDia}-TRIM`, `L=${hBars >= vBars ? lenH : lenV}`, trimTextH);
+        }
+        if (hBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Horiz`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenH, distWidthMm: Math.round(ob.w), count: hBars, totalM: Number(((hBars * lenH) / 1000).toFixed(2)) });
+        if (vBars > 0) boq.push({ mark: nextMark('OT'), element: `Opening ${oi + 1} Vert`, callout: `2T${trimDia}-T/B`, dia: trimDia, spc: 75, lengthMm: lenV, distWidthMm: Math.round(ob.h), count: vBars, totalM: Number(((vBars * lenV) / 1000).toFixed(2)) });
       }
     }
 
@@ -2474,7 +2568,7 @@
     // 3. CORE / SHEAR WALL TOP ADDITIONAL BARS (Parallel + Perpendicular Hooked)
     // =========================================================================
     if (opts.rebarIncludeWalls && walls.length > 0) {
-      const extW = 1000.0; // Exact from SAMPLE.dxf
+      const extW = 1000.0;
       const calloutStr = `T${dia}-${spc}-T`;
       for (let wi = 0; wi < walls.length; wi++) {
         const wb = walls[wi].bbox;
@@ -2482,54 +2576,51 @@
         stats.wallsReinforced++;
 
         if (isHoriz) {
-          // Parallel bar along wall (+1000 mm each end, offset 200 mm outside)
           const px1 = clampX(wb.minX - extW), px2 = clampX(wb.maxX + extW);
           const py = clampY(wb.maxY + 200);
           const pLen = roundNearest(px2 - px1, roundStep);
           recs.push(buildRebarPolylineRecord([{ x: px1, y: py }, { x: px2, y: py }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((px1 + px2) / 2, py, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          recs.push(buildRebarTextRecord((px1 + px2) / 2 - 500, py + 120, zRef, `${calloutStr} L=${pLen}`, 0, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          placeNonOverlappingLabel((px1 + px2) / 2, py, (px1 + px2) / 2 - 420, py + 120, calloutStr, `L=${pLen}`, barTextH);
           stats.wallParallelBars++;
           const pCnt = Math.max(3, Math.ceil((wb.h + 4 * (mainSlabThick || 250)) / spc) + 1);
           boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.h + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
 
-          // Perpendicular hooked bar extending from wall into adjacent slab
-          const spanU = findSpan(wb.cx, wb.cy, 'U'), spanD = findSpan(wb.cx, wb.cy, 'D');
-          const goUp = spanU >= spanD;
-          const perpLen = Math.max(1500, roundNearest((goUp ? spanU : spanD) / 6 + 600, roundStep));
+          const lnU = findClearSpan(wb, 'U'), lnD = findClearSpan(wb, 'D');
+          const goUp = lnU >= lnD;
+          const perpLen = Math.max(1800, roundNearest(0.30 * (goUp ? lnU : lnD) + wb.h / 2, roundStep));
           const y0 = wb.cy;
           const y1 = goUp ? clampY(y0 + perpLen) : clampY(y0 - perpLen);
           const actualPerp = roundNearest(Math.abs(y1 - y0) + hookLeg, roundStep);
           const ptsP = buildHookedBarPoints(wb.cx, y0, wb.cx, y1, true, false, hookLeg, 1);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(wb.cx, (y0 + y1) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          recs.push(buildRebarTextRecord(wb.cx + 140, (y0 + y1) / 2 - 400, zRef, `${calloutStr} L=${actualPerp}`, 90, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          placeNonOverlappingLabel(wb.cx, (y0 + y1) / 2, wb.cx + 180, (y0 + y1) / 2 - 120, calloutStr, `L=${actualPerp}`, barTextH);
           stats.wallPerpBars++;
           stats.hookedBars++;
           const perpCnt = Math.max(2, Math.ceil(wb.w / spc) + 1);
           boq.push({ mark: nextMark('WN'), element: `Wall ${wi + 1} Perp`, callout: calloutStr, dia, spc, lengthMm: actualPerp, distWidthMm: Math.round(wb.w), count: perpCnt, totalM: Number(((perpCnt * actualPerp) / 1000).toFixed(2)) });
         } else {
-          // Vertical wall: parallel bar + perpendicular hooked bar
           const py1 = clampY(wb.minY - extW), py2 = clampY(wb.maxY + extW);
           const px = clampX(wb.minX - 200);
           const pLen = roundNearest(py2 - py1, roundStep);
           recs.push(buildRebarPolylineRecord([{ x: px, y: py1 }, { x: px, y: py2 }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(px, (py1 + py2) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          recs.push(buildRebarTextRecord(px - 140, (py1 + py2) / 2 - 500, zRef, `${calloutStr} L=${pLen}`, 90, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          placeNonOverlappingLabel(px, (py1 + py2) / 2, px - 1050, (py1 + py2) / 2 - 120, calloutStr, `L=${pLen}`, barTextH);
           stats.wallParallelBars++;
           const pCnt = Math.max(3, Math.ceil((wb.w + 4 * (mainSlabThick || 250)) / spc) + 1);
           boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.w + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
 
-          const spanR = findSpan(wb.cx, wb.cy, 'R'), spanL = findSpan(wb.cx, wb.cy, 'L');
-          const goRight = spanR >= spanL;
-          const perpLen = Math.max(1500, roundNearest((goRight ? spanR : spanL) / 6 + 600, roundStep));
+          const lnR = findClearSpan(wb, 'R'), lnL = findClearSpan(wb, 'L');
+          const goRight = lnR >= lnL;
+          const perpLen = Math.max(1800, roundNearest(0.30 * (goRight ? lnR : lnL) + wb.w / 2, roundStep));
           const x0 = wb.cx;
           const x1 = goRight ? clampX(x0 + perpLen) : clampX(x0 - perpLen);
           const actualPerp = roundNearest(Math.abs(x1 - x0) + hookLeg, roundStep);
           const ptsP = buildHookedBarPoints(x0, wb.cy, x1, wb.cy, true, false, hookLeg, 1);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((x0 + x1) / 2, wb.cy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
-          recs.push(buildRebarTextRecord((x0 + x1) / 2 - 400, wb.cy + 140, zRef, `${calloutStr} L=${actualPerp}`, 0, 220, L_TXT, styleName, allocHandle, modelSpaceHandle));
+          placeNonOverlappingLabel((x0 + x1) / 2, wb.cy, (x0 + x1) / 2 - 420, wb.cy + 140, calloutStr, `L=${actualPerp}`, barTextH);
           stats.wallPerpBars++;
           stats.hookedBars++;
           const perpCnt = Math.max(2, Math.ceil(wb.h / spc) + 1);
@@ -3609,6 +3700,8 @@
       if (z < outMinZ) outMinZ = z; if (z > outMaxZ) outMaxZ = z;
     };
 
+    const isRebarOnly = !!(opts.generateRebar && opts.rebarOnlyOutput);
+    const trimmedBeamPolys = []; // Collected for beam-side opening trimmer exclusion in Reinforcement mode
     // Ensure layer 0 exists (Revision 3: lineweight 0 everywhere when forceZeroLineweight is ON)
     usedTargetLayers.set('0', { name: '0', color: 7, lineweight: opts.forceZeroLineweight ? 0.00 : -3, linetype: 'Continuous', visible: true });
 
@@ -3625,13 +3718,22 @@
       if (opts.dedupeLoadSegments && quirks.dupLoadIndices.has(e.index)) { deletedReasons.dupLoadSegments++; continue; }
       if (opts.removeZeroLength && quirks.zeroLenIndices.has(e.index)) { deletedReasons.zeroLength++; continue; }
 
-      // Revision 5: Remove hexagonal slab-thickness markers (replaced by rectangle around 3-line label)
-      if (opts.replaceSlabHexWithRect && quirks.slabTagHexIndices.has(e.index)) {
+      // Revision 5: Remove hexagonal slab-thickness markers (replaced by rectangle around 3-line label, or omitted in standalone Rebar DXF)
+      if ((opts.replaceSlabHexWithRect || isRebarOnly) && quirks.slabTagHexIndices.has(e.index)) {
         deletedReasons.replacedSlabHexagons++;
         continue;
       }
 
       const m = mappingBySource[e.layer];
+      // Standalone Reinforcement DXF: strip ALL GA text/annotations (W/RCB/column/slab thickness labels) while recording slab thickness values!
+      if (isRebarOnly && (e.type === 'MTEXT' || e.type === 'TEXT')) {
+        if (m && m.category === 'slab_outline') {
+          const thkVal = (e.textClean || '').replace(/[^\d.]/g, '');
+          if (thkVal) revStats.slabThicknesses.push(thkVal);
+        }
+        deletedReasons.omittedGaAnnotations = (deletedReasons.omittedGaAnnotations || 0) + 1;
+        continue;
+      }
       let targetName = (m && m.targetLayer && m.targetLayer.trim()) ? m.targetLayer.trim() : e.layer;
       // Slab edge keeps exact sample lineweight (0.30 mm / DXF 370 = 30 from ES-PL-FP-2NDF-GA.dxf) even when forceZeroLineweight is ON
       const isSlabEdgeCat = m && m.category === 'slab_outline';
@@ -3788,6 +3890,7 @@
             } else {
               for (let rIdx = 0; rIdx < trimRes.rects.length; rIdx++) {
                 outEntityRecords.push(buildClosedLwPolylineRecord(trimRes.rects[rIdx], zMm, targetName, allocHandle, modelSpaceHandle));
+                trimmedBeamPolys.push({ pts: trimRes.rects[rIdx], bbox: polyBBox2D(trimRes.rects[rIdx]) });
                 updateOutBBox(trimRes.rects[rIdx], zMm);
                 if (rIdx > 0) addedReasons.splitBeamEntities++;
               }
@@ -3925,14 +4028,16 @@
       }
     }
 
-    // Drop Panel Revision: Emit ES-DROPS plan outline, EC-100 dimensions on ES-DIM-DROP, and ES-THIK thickness circle + text
+    // Drop Panel Revision: Emit ES-DROPS plan outline; omit GA drop dims & thickness circles in standalone Reinforcement DXF
     if (opts.detectAndAnnotateDrops && dropInfo.detected.length > 0) {
       const dropLayerDef = resolveTplLayer('drop_panel', 'ES-DROPS', 10, 'HIDDEN', 0.00);
+      usedTargetLayers.set(dropLayerDef.name, dropLayerDef);
       const dimDropLayerDef = resolveTplLayer('dim_drop', 'ES-DIM-DROP', 8, 'Continuous', 0.00);
       const thikLayerDef = resolveTplLayer('slab_anno', 'ES-THIK', 3, 'Continuous', 0.00);
-      usedTargetLayers.set(dropLayerDef.name, dropLayerDef);
-      usedTargetLayers.set(dimDropLayerDef.name, dimDropLayerDef);
-      usedTargetLayers.set(thikLayerDef.name, thikLayerDef);
+      if (!isRebarOnly) {
+        usedTargetLayers.set(dimDropLayerDef.name, dimDropLayerDef);
+        usedTargetLayers.set(thikLayerDef.name, thikLayerDef);
+      }
 
       const slabBox = dropInfo.mainSlabBBox;
       const slabPoly = dropInfo.mainSlabPts;
@@ -3945,28 +4050,30 @@
         addedReasons.dropPanelOutlines++;
         updateOutBBox(dp.pts, dp.z);
 
-        // 2. Two plan dimensions strictly INSIDE the slab boundary on ES-DIM-DROP with active dimStyle (EC-100)
-        const dims = computeInwardDropDimensions(b, slabPoly, slabBox);
-        outEntityRecords.push(buildLinearDimensionRecord(
-          dims.horiz.p1, dims.horiz.p2, dims.horiz.dimPt, dims.horiz.textPt,
-          dims.horiz.angle, dims.horiz.measurement, dp.z, dimDropLayerDef.name, allocHandle, modelSpaceHandle, activeDimStyle.name
-        ));
-        addedReasons.dropPanelDims++;
+        if (!isRebarOnly) {
+          // 2. Two plan dimensions strictly INSIDE the slab boundary on ES-DIM-DROP with active dimStyle (EC-100)
+          const dims = computeInwardDropDimensions(b, slabPoly, slabBox);
+          outEntityRecords.push(buildLinearDimensionRecord(
+            dims.horiz.p1, dims.horiz.p2, dims.horiz.dimPt, dims.horiz.textPt,
+            dims.horiz.angle, dims.horiz.measurement, dp.z, dimDropLayerDef.name, allocHandle, modelSpaceHandle, activeDimStyle.name
+          ));
+          addedReasons.dropPanelDims++;
 
-        outEntityRecords.push(buildLinearDimensionRecord(
-          dims.vert.p1, dims.vert.p2, dims.vert.dimPt, dims.vert.textPt,
-          dims.vert.angle, dims.vert.measurement, dp.z, dimDropLayerDef.name, allocHandle, modelSpaceHandle, activeDimStyle.name
-        ));
-        addedReasons.dropPanelDims++;
+          outEntityRecords.push(buildLinearDimensionRecord(
+            dims.vert.p1, dims.vert.p2, dims.vert.dimPt, dims.vert.textPt,
+            dims.vert.angle, dims.vert.measurement, dp.z, dimDropLayerDef.name, allocHandle, modelSpaceHandle, activeDimStyle.name
+          ));
+          addedReasons.dropPanelDims++;
 
-        // 3. Thickness circle guaranteed 100% INSIDE the drop panel polygon + centered thickness text on ES-THIK
-        if (dp.thicknessMm) {
-          const circ = placeDropThicknessCircle(dp.pts, b, colPolyList);
-          const txtH = Math.round(256 * (circ.radius / 422.5));
-          outEntityRecords.push(buildCircleRecord(circ.cx, circ.cy, dp.z, circ.radius, thikLayerDef.name, allocHandle, modelSpaceHandle));
-          addedReasons.dropPanelCircles++;
-          outEntityRecords.push(buildDropThickMtextRecord(circ.cx, circ.cy, dp.z, Math.round(dp.thicknessMm), txtH, thikLayerDef.name, allocHandle, modelSpaceHandle));
-          addedReasons.dropPanelTexts++;
+          // 3. Thickness circle guaranteed 100% INSIDE the drop panel polygon + centered thickness text on ES-THIK
+          if (dp.thicknessMm) {
+            const circ = placeDropThicknessCircle(dp.pts, b, colPolyList);
+            const txtH = Math.round(256 * (circ.radius / 422.5));
+            outEntityRecords.push(buildCircleRecord(circ.cx, circ.cy, dp.z, circ.radius, thikLayerDef.name, allocHandle, modelSpaceHandle));
+            addedReasons.dropPanelCircles++;
+            outEntityRecords.push(buildDropThickMtextRecord(circ.cx, circ.cy, dp.z, Math.round(dp.thicknessMm), txtH, thikLayerDef.name, allocHandle, modelSpaceHandle));
+            addedReasons.dropPanelTexts++;
+          }
         }
       }
     }
@@ -4012,6 +4119,18 @@
         ? polyBBox2D(allSlabPts)
         : (dropInfo.mainSlabBBox || { minX: outMinX, maxX: outMaxX, minY: outMinY, maxY: outMaxY, w: outMaxX - outMinX, h: outMaxY - outMinY });
 
+      // Collect all beam footprints (trimmed or untrimmed) for beam-side opening trimmer exclusion
+      const gaBeams = [...trimmedBeamPolys];
+      if (!gaBeams.length) {
+        for (const e of doc.entities) {
+          const m = mappingBySource[e.layer];
+          if (m && m.category === 'beam' && e.type === 'LWPOLYLINE' && e.closed && e.pts.length >= 3) {
+            const sPts = e.pts.map(p => ({ x: p.x * scaleFactor, y: p.y * scaleFactor }));
+            gaBeams.push({ pts: sPts, bbox: polyBBox2D(sPts) });
+          }
+        }
+      }
+
       const rebarRes = generateReinforcementSuite({
         slabZones,
         mainSlabBBox: overallSlabBBox,
@@ -4019,6 +4138,7 @@
         cols: gaCols,
         walls: gaWalls,
         openings: gaOpenings,
+        beams: gaBeams,
         drops: dropInfo.detected,
         zRef
       }, opts, allocHandle, modelSpaceHandle, activeTextStyle.name || SAMPLE_TEXT_STYLE.name, activeDimStyle.name || 'EC-100');
@@ -4036,15 +4156,17 @@
         usedTargetLayers.set('ES-VIEWPORT', { name: 'ES-VIEWPORT', color: 5, lineweight: 0.00, linetype: 'Continuous', visible: true, noPlot: true });
         usedTargetLayers.set('G-ANNO-TTLB', { name: 'G-ANNO-TTLB', color: 6, lineweight: 0.00, linetype: 'Continuous', visible: true });
         usedTargetLayers.set('ES-TITLE-Revision', { name: 'ES-TITLE-Revision', color: 4, lineweight: 0.00, linetype: 'Continuous', visible: true });
-        const rftPs = buildGaPaperSpaceEntities(rftCombinedBBox, doc.fileName, allocHandle, rftPaperSpaceHandle, 'RFT', 'REINFORCEMENT');
+        // In standalone Reinforcement DXF, attach RFT layout to primary Layout1 (paperSpaceHandle) so RFT is the first/active tab!
+        const targetRftHandle = isRebarOnly ? paperSpaceHandle : rftPaperSpaceHandle;
+        const rftPs = buildGaPaperSpaceEntities(rftCombinedBBox, doc.fileName, allocHandle, targetRftHandle, 'RFT', 'REINFORCEMENT');
         for (const r of rftPs.records) outEntityRecords.push(r);
         addedReasons.rftPaperSpaceEntities = rftPs.records.length;
         revStats.rftLayoutMeta = rftPs.meta;
       }
     }
 
-    // GA Paper-Space Layout: A1 Title Block Frame + Centered Large Viewport on Layout "GA"
-    if (opts.generateGaLayout && Number.isFinite(outMinX) && Number.isFinite(outMaxX)) {
+    // GA Paper-Space Layout: A1 Title Block Frame + Centered Large Viewport on Layout "GA" (skipped in standalone Reinforcement DXF)
+    if (opts.generateGaLayout && !isRebarOnly && Number.isFinite(outMinX) && Number.isFinite(outMaxX)) {
       usedTargetLayers.set('ES-VIEWPORT', { name: 'ES-VIEWPORT', color: 5, lineweight: 0.00, linetype: 'Continuous', visible: true, noPlot: true });
       usedTargetLayers.set('G-ANNO-TTLB', { name: 'G-ANNO-TTLB', color: 6, lineweight: 0.00, linetype: 'Continuous', visible: true });
       usedTargetLayers.set('ES-TITLE-Revision', { name: 'ES-TITLE-Revision', color: 4, lineweight: 0.00, linetype: 'Continuous', visible: true });
@@ -4221,13 +4343,13 @@
         for (const rec of outEntityRecords) {
           for (const rp of rec) outPairs.push(rp);
         }
-      } else if (sec.name === 'OBJECTS' && (opts.generateGaLayout || (opts.generateRebar && opts.rebarIncludeLayout))) {
-        // Rename Layout1 -> GA (and Layout2 -> RFT when rebar layout active) with A1 paper size (841 x 594 mm)
+      } else if (sec.name === 'OBJECTS' && ((opts.generateGaLayout && !isRebarOnly) || (opts.generateRebar && opts.rebarIncludeLayout))) {
+        // Pure GA: Layout1 -> GA; Standalone Reinforcement: Layout1 -> RFT; Combined: Layout1 -> GA & Layout2 -> RFT
         const bp = sec.pairs;
         let inTargetLayout = false;
         let inAcDbLayout = false;
-        const doGa = !!opts.generateGaLayout;
-        const doRft = !!(opts.generateRebar && opts.rebarIncludeLayout);
+        const l1NewName = isRebarOnly ? 'RFT' : (opts.generateGaLayout ? 'GA' : null);
+        const l2NewName = (!isRebarOnly && opts.generateRebar && opts.rebarIncludeLayout) ? 'RFT' : null;
         for (let i = 0; i < bp.length; i++) {
           const p = bp[i];
           if (p.code === 0) {
@@ -4235,7 +4357,7 @@
             inAcDbLayout = false;
             if (p.value === 'LAYOUT') {
               for (let j = i + 1; j < bp.length && bp[j].code !== 0; j++) {
-                if (bp[j].code === 1 && ((doGa && bp[j].value === 'Layout1') || (doRft && bp[j].value === 'Layout2'))) {
+                if (bp[j].code === 1 && ((l1NewName && bp[j].value === 'Layout1') || (l2NewName && bp[j].value === 'Layout2'))) {
                   inTargetLayout = true; break;
                 }
               }
@@ -4243,14 +4365,14 @@
           }
           if (p.code === 100 && p.value === 'AcDbLayout') inAcDbLayout = true;
 
-          if (doGa && p.code === 3 && p.value === 'Layout1') {
-            outPairs.push({ code: 3, raw: 'GA' });
-          } else if (doRft && p.code === 3 && p.value === 'Layout2') {
-            outPairs.push({ code: 3, raw: 'RFT' });
-          } else if (doGa && inTargetLayout && p.code === 1 && p.value === 'Layout1') {
-            outPairs.push({ code: 1, raw: 'GA' });
-          } else if (doRft && inTargetLayout && p.code === 1 && p.value === 'Layout2') {
-            outPairs.push({ code: 1, raw: 'RFT' });
+          if (l1NewName && p.code === 3 && p.value === 'Layout1') {
+            outPairs.push({ code: 3, raw: l1NewName });
+          } else if (l2NewName && p.code === 3 && p.value === 'Layout2') {
+            outPairs.push({ code: 3, raw: l2NewName });
+          } else if (l1NewName && inTargetLayout && p.code === 1 && p.value === 'Layout1') {
+            outPairs.push({ code: 1, raw: l1NewName });
+          } else if (l2NewName && inTargetLayout && p.code === 1 && p.value === 'Layout2') {
+            outPairs.push({ code: 1, raw: l2NewName });
           } else if (inTargetLayout && !inAcDbLayout && p.code === 44) {
             outPairs.push({ code: 44, raw: '841.0' });
           } else if (inTargetLayout && !inAcDbLayout && p.code === 45) {
@@ -4283,7 +4405,7 @@
     const outputText = linesOut.join(doc.eol) + doc.eol;
 
     // Mandatory Integrity Re-Parse & Validation!
-    const outputName = doc.fileName.replace(/\.dxf$/i, '') + '_processed.dxf';
+    const outputName = doc.fileName.replace(/\.dxf$/i, '') + (isRebarOnly ? '_reinforcement.dxf' : '_processed.dxf');
     const reParsed = parseDXF(outputText, outputName);
     const totalDeleted = Object.values(deletedReasons).reduce((a, b) => a + b, 0);
     const totalAdded = Object.values(addedReasons).reduce((a, b) => a + b, 0);
@@ -4714,7 +4836,9 @@
 
   function processFileRecord(rec) {
     const activeTpl = getAllTemplates()[state.activeTemplateId] || null;
-    rec.result = E.processDXF(rec.doc, rec.mappings, { ...rec.options, templateSpec: activeTpl });
+    // Always generate pure GA output (<name>_processed.dxf) AND standalone Reinforcement output (<name>_reinforcement.dxf)
+    rec.result = E.processDXF(rec.doc, rec.mappings, { ...rec.options, generateRebar: false, templateSpec: activeTpl });
+    rec.rebarResult = E.processDXF(rec.doc, rec.mappings, { ...rec.options, generateRebar: true, rebarOnlyOutput: true, templateSpec: activeTpl });
     rec.status = rec.result.validation.status;
   }
 
@@ -5280,7 +5404,7 @@
   // ---- STEP 7: REINFORCEMENT (REBAR) TAB ----
   function renderRebar(rec) {
     const o = rec.options;
-    const rb = rec.result && rec.result.validation.summary.revStats && rec.result.validation.summary.revStats.rebarStats;
+    const rb = rec.rebarResult && rec.rebarResult.validation.summary.revStats && rec.rebarResult.validation.summary.revStats.rebarStats;
     const boqRows = rb && rb.boq.length ? rb.boq.map(b => `<tr>
       <td class="mono"><strong>${esc(b.mark)}</strong></td>
       <td>${esc(b.element)}</td>
@@ -5632,7 +5756,10 @@
         <td class="mono">${v.summary.outputEntities}</td>
         <td class="mono">${v.summary.bboxAfter.width.toFixed(1)} &times; ${v.summary.bboxAfter.height.toFixed(1)} mm</td>
         <td><span class="pill ${cls}">${esc(v.status)}</span></td>
-        <td><button class="sm primary" data-dl="${f.id}">Download DXF</button></td>
+        <td>
+          <button class="sm primary" data-dl="${f.id}">Download GA DXF</button>
+          ${f.rebarResult ? `<button class="sm success" data-dl-rft="${f.id}" style="margin-left:4px;">Download Rebar DXF</button>` : ''}
+        </td>
       </tr>`;
     }).join('');
 
@@ -5657,6 +5784,12 @@
         if (f && f.result) downloadText(f.result.outputText, f.result.outputName, 'application/dxf');
       };
     });
+    document.querySelectorAll('[data-dl-rft]').forEach(b => {
+      b.onclick = () => {
+        const f = state.files.find(x => x.id === b.dataset.dlRft);
+        if (f && f.rebarResult) downloadText(f.rebarResult.outputText, f.rebarResult.outputName, 'application/dxf');
+      };
+    });
     document.getElementById('btnDownloadReport').onclick = () => {
       const report = state.files.map(f => f.result.validation);
       downloadText(JSON.stringify(report, null, 2), 'validation_report.json', 'application/json');
@@ -5667,6 +5800,7 @@
       const mappingsExport = {};
       for (const f of state.files) {
         zipEntries.push({ name: f.result.outputName, content: f.result.outputText });
+        if (f.rebarResult) zipEntries.push({ name: f.rebarResult.outputName, content: f.rebarResult.outputText });
         reports.push(f.result.validation);
         mappingsExport[f.name] = f.mappings;
       }
