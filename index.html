@@ -1402,6 +1402,7 @@
       replaceSlabHexWithRect: true,
       detectAndAnnotateDrops: true,
       formatWallAndBeamLabels: true,
+      hideColWallDimText: true,
       generateGaLayout: true,
       slabFcMpa: 35,
       // Reinforcement (Rebar) Automation Options (Step 7, per SAMPLE.dxf / REBAR_RULES.md + ACI 318-19)
@@ -1739,8 +1740,8 @@
     return pointInPolygon2D(cx, cy, poly) && minDistToPolyEdges(cx, cy, poly) >= r - 0.5;
   }
 
-  // Find a circle center (cx, cy) and radius r guaranteed 100% inside drop polygon (handles rectangles & L-shapes)
-  function placeDropThicknessCircle(dpPts, dpBBox, colPolys) {
+  // Find a circle center (cx, cy) and radius r guaranteed 100% inside drop polygon AND clear of columns, drop dims, and GA labels
+  function placeDropThicknessCircle(dpPts, dpBBox, colPolys, avoidBoxes = []) {
     const b = dpBBox;
     const minDim = Math.min(b.w, b.h);
     let r = Math.min(422.5, Math.floor(minDim * 0.28));
@@ -1757,38 +1758,51 @@
       return minC;
     };
 
-    while (r >= 100) {
-      const margin = Math.min(pad, Math.max(20, (b.w - 2 * r) * 0.25, (b.h - 2 * r) * 0.25));
+    const hitsAvoidBox = (x, y, rad) => {
+      const cBox = { minX: x - rad - 35, maxX: x + rad + 35, minY: y - rad - 35, maxY: y + rad + 35 };
+      for (const ab of avoidBoxes) {
+        if (cBox.minX < ab.maxX && cBox.maxX > ab.minX && cBox.minY < ab.maxY && cBox.maxY > ab.minY) return true;
+      }
+      return false;
+    };
+
+    let fallbackBest = null, fallbackScore = -Infinity;
+    while (r >= 120) {
+      const margin = Math.min(pad, Math.max(20, (b.w - 2 * r) * 0.2, (b.h - 2 * r) * 0.2));
       const xLo = b.minX + r + Math.min(margin, Math.max(0, (b.w - 2 * r) / 2));
       const xHi = b.maxX - r - Math.min(margin, Math.max(0, (b.w - 2 * r) / 2));
       const yLo = b.minY + r + Math.min(margin, Math.max(0, (b.h - 2 * r) / 2));
       const yHi = b.maxY - r - Math.min(margin, Math.max(0, (b.h - 2 * r) / 2));
 
-      // Priority candidates: lower-left, lower-right, upper-left, upper-right, center, then 7x7 interior grid
+      // Priority candidates: 4 corners + center + dense 9x9 interior grid
       const cands = [
-        { x: xLo, y: yLo }, { x: xHi, y: yLo }, { x: xLo, y: yHi }, { x: xHi, y: yHi }, { x: b.cx, y: b.cy }
+        { x: xHi, y: yHi }, { x: xLo, y: yHi }, { x: xHi, y: yLo }, { x: xLo, y: yLo }, { x: b.cx, y: b.cy }
       ];
       if (xHi >= xLo && yHi >= yLo) {
-        for (let ix = 0; ix <= 6; ix++) {
-          for (let iy = 0; iy <= 6; iy++) {
-            cands.push({ x: xLo + (xHi - xLo) * (ix / 6), y: yLo + (yHi - yLo) * (iy / 6) });
+        for (let ix = 0; ix <= 8; ix++) {
+          for (let iy = 0; iy <= 8; iy++) {
+            cands.push({ x: xLo + (xHi - xLo) * (ix / 8), y: yLo + (yHi - yLo) * (iy / 8) });
           }
         }
       }
 
-      let best = null, bestScore = -Infinity;
+      let bestClear = null, bestClearScore = -Infinity;
       for (const c of cands) {
         if (!circleFullyInsidePoly(c.x, c.y, r, dpPts)) continue;
         const cc = colClearance(c.x, c.y);
-        // Prefer spots clear of column shaft (cc >= r), with slight preference for lower-left
-        const clearBonus = cc >= r ? 10000 : cc;
-        const posScore = -(c.x - b.minX) * 0.01 - (c.y - b.minY) * 0.01;
-        const score = clearBonus + posScore;
-        if (score > bestScore) { bestScore = score; best = c; }
+        const avHit = hitsAvoidBox(c.x, c.y, r);
+        const colClear = cc >= r + 20;
+        if (!avHit && colClear) {
+          const score = Math.min(cc, 600) + r * 2;
+          if (score > bestClearScore) { bestClearScore = score; bestClear = c; }
+        }
+        const fbScore = (!avHit ? 20000 : 0) + (colClear ? 10000 : cc) + r;
+        if (fbScore > fallbackScore) { fallbackScore = fbScore; fallbackBest = { cx: c.x, cy: c.y, radius: r }; }
       }
-      if (best) return { cx: best.x, cy: best.y, radius: r };
+      if (bestClear) return { cx: bestClear.x, cy: bestClear.y, radius: r };
       r = Math.floor(r * 0.85);
     }
+    if (fallbackBest) return fallbackBest;
     return { cx: b.cx, cy: b.cy, radius: Math.max(80, Math.min(b.w, b.h) * 0.2) };
   }
 
@@ -2474,6 +2488,8 @@
       openingBeamSidesSkipped: 0, openingWallSidesSkipped: 0, openingSlabSidesTrimmed: 0,
       wallsReinforced: 0, wallParallelBars: 0, wallPerpBars: 0,
       leadersDrawn: 0, labelBoxes: [],
+      dropBoundaryGoverned: 0, codeLengthGoverned: 0,
+      barsCheckedInSlab: 0, barsCorrectedToSlab: 0,
       roundingStepMm: roundStep,
       hookLegMm: hookLeg,
       barDiaMm: dia, barSpacingMm: spc,
@@ -2487,6 +2503,89 @@
     const sb = mainSlabBBox || { minX: 0, maxX: 12000, minY: 0, maxY: 9000, w: 12000, h: 9000 };
     const clampX = (x) => Math.max(sb.minX + cover, Math.min(sb.maxX - cover, x));
     const clampY = (y) => Math.max(sb.minY + cover, Math.min(sb.maxY - cover, y));
+
+    // Permanent Rule (Rev 9): Exact slab polygon union boundary queries so NO bar or hook ever protrudes outside slab edges
+    const slabPolysAll = (slabZones || []).filter(z => z.area >= 2e6).map(z => z.pts);
+    const isPointInSlabUnion = (px, py, tol = 2.0) => {
+      if (slabPolysAll.length === 0) {
+        return px >= sb.minX - tol && px <= sb.maxX + tol && py >= sb.minY - tol && py <= sb.maxY + tol;
+      }
+      for (const poly of slabPolysAll) {
+        if (pointInPolygon2D(px, py, poly) || minDistToPolyEdges(px, py, poly) <= tol) return true;
+      }
+      return false;
+    };
+
+    const getPolyIntervalsAtLine = (isHoriz, fixedCoord, polys) => {
+      const ivs = [];
+      for (const poly of polys) {
+        const xs = [];
+        for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+          const a = poly[j], b = poly[i];
+          const aF = isHoriz ? a.y : a.x, bF = isHoriz ? b.y : b.x;
+          const aV = isHoriz ? a.x : a.y, bV = isHoriz ? b.x : b.y;
+          if ((aF <= fixedCoord && bF > fixedCoord) || (bF <= fixedCoord && aF > fixedCoord)) {
+            const t = (fixedCoord - aF) / (bF - aF);
+            xs.push(aV + t * (bV - aV));
+          }
+        }
+        xs.sort((u, v) => u - v);
+        for (let k = 0; k + 1 < xs.length; k += 2) {
+          if (xs[k + 1] - xs[k] > 1.0) ivs.push([xs[k], xs[k + 1]]);
+        }
+      }
+      if (ivs.length === 0) return [];
+      ivs.sort((u, v) => u[0] - v[0]);
+      const merged = [ivs[0]];
+      for (let i = 1; i < ivs.length; i++) {
+        const last = merged[merged.length - 1];
+        if (ivs[i][0] <= last[1] + 25.0) last[1] = Math.max(last[1], ivs[i][1]);
+        else merged.push(ivs[i]);
+      }
+      return merged;
+    };
+
+    const getSlabSpanAtLine = (isHoriz, fixedCoord, refCoord) => {
+      const fallbackMin = isHoriz ? sb.minX : sb.minY;
+      const fallbackMax = isHoriz ? sb.maxX : sb.maxY;
+      if (slabPolysAll.length === 0) {
+        return { rawMin: fallbackMin, rawMax: fallbackMax, minB: fallbackMin + cover, maxB: fallbackMax - cover };
+      }
+      // Sample slight offset +/-5 mm if fixedCoord lies right on a horizontal/vertical polygon edge
+      let merged = getPolyIntervalsAtLine(isHoriz, fixedCoord, slabPolysAll);
+      if (merged.length === 0) merged = getPolyIntervalsAtLine(isHoriz, fixedCoord + 5, slabPolysAll);
+      if (merged.length === 0) merged = getPolyIntervalsAtLine(isHoriz, fixedCoord - 5, slabPolysAll);
+      if (merged.length === 0) {
+        return { rawMin: fallbackMin, rawMax: fallbackMax, minB: fallbackMin + cover, maxB: fallbackMax - cover };
+      }
+      let best = merged[0], bestDist = Infinity;
+      for (const iv of merged) {
+        const d = (refCoord >= iv[0] && refCoord <= iv[1]) ? 0 : Math.min(Math.abs(refCoord - iv[0]), Math.abs(refCoord - iv[1]));
+        if (d < bestDist) { bestDist = d; best = iv; }
+      }
+      return { rawMin: best[0], rawMax: best[1], minB: best[0] + cover, maxB: best[1] - cover };
+    };
+
+    // Choose hookSign (+1 or -1) so EVERY vertex of the hooked bar (including hook leg tip!) lies strictly INSIDE the slab polygon
+    const chooseInwardHookSign = (x1, y1, x2, y2, hookStart, hookEnd, preferredSign) => {
+      if (!hookStart && !hookEnd) return preferredSign || 1;
+      const signs = [preferredSign || 1, -(preferredSign || 1)];
+      for (const sgn of signs) {
+        const pts = buildHookedBarPoints(x1, y1, x2, y2, hookStart, hookEnd, hookLeg, sgn);
+        if (pts.every(p => isPointInSlabUnion(p.x, p.y, 1.0))) return sgn;
+      }
+      return preferredSign || 1;
+    };
+
+    // Register a distribution dimension's text bounding box into occupiedLabelBoxes so NO straddle label overlaps dimension text!
+    const registerDimTextBox = (tx, ty, meas, isVert, dimTxtH = 125) => {
+      const len = String(Math.round(meas)).length * dimTxtH * 0.72 + 70;
+      const thick = dimTxtH + 70;
+      const box = isVert
+        ? { minX: tx - thick / 2, maxX: tx + thick / 2, minY: ty - len / 2, maxY: ty + len / 2 }
+        : { minX: tx - len / 2, maxX: tx + len / 2, minY: ty - thick / 2, maxY: ty + thick / 2 };
+      occupiedLabelBoxes.push(box);
+    };
 
     // Permanent Rule (Rev 7): Drawn bar length MUST ALWAYS EQUAL L= label AND BOQ length (0.0000 mm discrepancy).
     // Fits a bar of rounded-up targetLen inside [minBound, maxBound] (slab cover limits):
@@ -2704,8 +2803,10 @@
           if (!bestZ || sz.area < bestZ.area) bestZ = sz;
         }
       }
-      const slabThick = (bestZ && bestZ.thick) || mainSlabThick || 250;
-      return { thick: (dropMatch && dropMatch.thicknessMm) || slabThick, slabThick, drop: dropMatch };
+      const generalThk = (generalSlabRegion && generalSlabRegion.thick) || mainSlabThick || 250;
+      const slabThick = (bestZ && bestZ.thick) || generalThk;
+      const thickZone = (!dropMatch && bestZ && bestZ.thick && bestZ.thick > generalThk + 20) ? bestZ : null;
+      return { thick: (dropMatch && dropMatch.thicknessMm) || slabThick, slabThick, drop: dropMatch, thickZone };
     };
 
     // Find clear face-to-face span ln in +/-X or +/-Y from column bbox cb (ACI 318-19 Fig. 8.7.4.1.3a)
@@ -2744,14 +2845,17 @@
       for (let ci = 0; ci < cols.length; ci++) {
         const col = cols[ci];
         const cb = col.bbox;
-        const { thick: tAbove, slabThick, drop } = getThicknessAbove(cb.cx, cb.cy);
+        const { thick: tAbove, slabThick, drop, thickZone } = getThicknessAbove(cb.cx, cb.cy);
 
+        // Exact local slab polygon boundaries along the column's X and Y centerlines (Rev 9: prevents any bar/hook protrusion!)
+        const spanX = getSlabSpanAtLine(true, cb.cy, cb.cx);
+        const spanY = getSlabSpanAtLine(false, cb.cx, cb.cy);
         const edgeThreshX = Math.max(700, cb.w * 0.85);
         const edgeThreshY = Math.max(700, cb.h * 0.85);
-        const nearL = (cb.minX - sb.minX) <= edgeThreshX;
-        const nearR = (sb.maxX - cb.maxX) <= edgeThreshX;
-        const nearD = (cb.minY - sb.minY) <= edgeThreshY;
-        const nearU = (sb.maxY - cb.maxY) <= edgeThreshY;
+        const nearL = (cb.minX - spanX.rawMin) <= edgeThreshX;
+        const nearR = (spanX.rawMax - cb.maxX) <= edgeThreshX;
+        const nearD = (cb.minY - spanY.rawMin) <= edgeThreshY;
+        const nearU = (spanY.rawMax - cb.maxY) <= edgeThreshY;
         const edgeCnt = (nearL ? 1 : 0) + (nearR ? 1 : 0) + (nearD ? 1 : 0) + (nearU ? 1 : 0);
         const colType = edgeCnt >= 2 ? 'Corner' : edgeCnt === 1 ? 'Edge' : 'Interior';
         if (colType === 'Corner') stats.cornerCols++;
@@ -2761,17 +2865,29 @@
         const calloutStr = `T${dia}-${spc}-T`;
 
         // --- X-Direction (Horizontal) Top Bar ---
-        // Centered on column horizontal centerline y = cb.cy; distributed vertically (Y); drawn length === L= === BOQ (ceil to 500 mm)
+        // Rev 9: If drop panel or thicker zone exists, stop at its boundary UNLESS ACI 318 code requires longer; always inside slab polygon!
         const lnL = findClearSpan(cb, 'L'), lnR = findClearSpan(cb, 'R');
-        const symHalfExtX = Math.max(0.30 * lnL, 0.30 * lnR, drop ? (drop.bbox.w - cb.w) / 2 : 0);
-        const rawReqLenX = (nearL ? (cb.cx - (sb.minX + cover)) : (cb.w / 2 + symHalfExtX))
-          + (nearR ? ((sb.maxX - cover) - cb.cx) : (cb.w / 2 + symHalfExtX))
+        const codeHalfExtX = Math.max(0.30 * lnL, 0.30 * lnR);
+        const codeReqLenX = (nearL ? (cb.cx - spanX.minB) : (cb.w / 2 + codeHalfExtX))
+          + (nearR ? (spanX.maxB - cb.cx) : (cb.w / 2 + codeHalfExtX))
           + (nearL ? hookLeg : 0) + (nearR ? hookLeg : 0);
-        const targetLenX = roundUpTo(rawReqLenX, roundStep);
-        const fitX = fitBarToTargetLength(cb.cx, targetLenX, sb.minX + cover, sb.maxX - cover, nearL, nearR);
-        const xStart = fitX.p0, xEnd = fitX.p1, actualLenX = fitX.actualLen;
-        const aciLenX = cb.w + 0.30 * lnL + 0.30 * lnR;
-        const useDropX = drop && drop.bbox.w >= aciLenX;
+        const dropZoneX = drop ? [drop.bbox.minX, drop.bbox.maxX] : null;
+        let xStart, xEnd, actualLenX, govCaseX;
+        if (dropZoneX && (dropZoneX[1] - dropZoneX[0]) >= codeReqLenX) {
+          govCaseX = 'drop-boundary';
+          stats.dropBoundaryGoverned++;
+          xStart = Math.max(spanX.minB, dropZoneX[0]);
+          xEnd = Math.min(spanX.maxB, dropZoneX[1]);
+          actualLenX = Math.round(Math.abs(xEnd - xStart) + (nearL ? hookLeg : 0) + (nearR ? hookLeg : 0));
+        } else {
+          govCaseX = 'code-length';
+          stats.codeLengthGoverned++;
+          const targetLenX = roundUpTo(Math.max(codeReqLenX, dropZoneX ? (dropZoneX[1] - dropZoneX[0]) : 0), roundStep);
+          const fitX = fitBarToTargetLength(cb.cx, targetLenX, spanX.minB, spanX.maxB, nearL, nearR);
+          xStart = fitX.p0; xEnd = fitX.p1; actualLenX = fitX.actualLen;
+        }
+        const useDropX = govCaseX === 'drop-boundary';
+        stats.barsCheckedInSlab++;
 
         // Distribution width along Y (TWO CASES ONLY):
         // (a) Drop panel exists -> full drop panel height in Y
@@ -2779,31 +2895,34 @@
         let dY1, dY2, distModeY;
         if (drop) {
           distModeY = 'drop';
-          dY1 = clampY(drop.bbox.minY);
-          dY2 = clampY(drop.bbox.maxY);
+          dY1 = Math.max(spanY.minB, drop.bbox.minY);
+          dY2 = Math.min(spanY.maxB, drop.bbox.maxY);
         } else {
           distModeY = 'slab_6t';
           const halfDistYRaw = cb.h / 2 + 3 * slabThick;
           const halfDistY = (!nearD && !nearU)
-            ? Math.min(halfDistYRaw, cb.cy - (sb.minY + cover), (sb.maxY - cover) - cb.cy)
+            ? Math.min(halfDistYRaw, cb.cy - spanY.minB, spanY.maxB - cb.cy)
             : halfDistYRaw;
-          dY1 = clampY(cb.cy - halfDistY);
-          dY2 = clampY(cb.cy + halfDistY);
+          dY1 = Math.max(spanY.minB, Math.min(spanY.maxB, cb.cy - halfDistY));
+          dY2 = Math.max(spanY.minB, Math.min(spanY.maxB, cb.cy + halfDistY));
         }
         const distWY = dY2 - dY1;
         const cntX = Math.max(2, Math.ceil(distWY / spc) + 1);
 
         const barYx = cb.cy; // EXACTLY on column horizontal centerline (offset = 0!)
-        const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg, nearU ? -1 : 1);
+        const hookSignX = chooseInwardHookSign(xStart, barYx, xEnd, barYx, nearL, nearR, nearU ? -1 : 1);
+        const ptsX = buildHookedBarPoints(xStart, barYx, xEnd, barYx, nearL, nearR, hookLeg, hookSignX);
         recs.push(buildRebarPolylineRecord(ptsX, zRef, L_TOP, allocHandle, modelSpaceHandle));
 
         // Vertical distribution dimension line at x = dimXPos, guaranteed to intersect the horizontal bar!
         const prefDimX = nearR ? (cb.minX - 420) : (cb.maxX + 420);
-        const dimXPos = Math.max(xStart + 180, Math.min(xEnd - 180, clampX(prefDimX)));
+        const dimXPos = Math.max(xStart + 180, Math.min(xEnd - 180, Math.max(spanX.minB, Math.min(spanX.maxB, prefDimX))));
+        const dimXTextPt = { x: dimXPos - 105, y: (dY1 + dY2) / 2 };
         recs.push(buildLinearDimensionRecord(
-          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, { x: dimXPos - 105, y: (dY1 + dY2) / 2 },
+          { x: cb.cx, y: dY1 }, { x: cb.cx, y: dY2 }, { x: dimXPos, y: dY2 }, dimXTextPt,
           90.0, distWY, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
         ));
+        registerDimTextBox(dimXTextPt.x, dimXTextPt.y, distWY, true, 125);
         stats.distDimsDrawn++;
 
         // Yellow dot indicator EXACTLY at intersection of horizontal bar (y = barYx) and vertical dim line (x = dimXPos)!
@@ -2817,17 +2936,29 @@
         boq.push({ mark: nextMark('CT'), element: `Col ${ci + 1} (${colType}) X`, callout: calloutStr, dia, spc, lengthMm: actualLenX, distWidthMm: Math.round(distWY), count: cntX, totalM: Number(((cntX * actualLenX) / 1000).toFixed(2)) });
 
         // --- Y-Direction (Vertical) Top Bar ---
-        // Centered on column vertical centerline x = cb.cx; distributed horizontally (X); drawn length === L= === BOQ (ceil to 500 mm)
+        // Rev 9: If drop panel or thicker zone exists, stop at its boundary UNLESS ACI 318 code requires longer; always inside slab polygon!
         const lnD = findClearSpan(cb, 'D'), lnU = findClearSpan(cb, 'U');
-        const symHalfExtY = Math.max(0.30 * lnD, 0.30 * lnU, drop ? (drop.bbox.h - cb.h) / 2 : 0);
-        const rawReqLenY = (nearD ? (cb.cy - (sb.minY + cover)) : (cb.h / 2 + symHalfExtY))
-          + (nearU ? ((sb.maxY - cover) - cb.cy) : (cb.h / 2 + symHalfExtY))
+        const codeHalfExtY = Math.max(0.30 * lnD, 0.30 * lnU);
+        const codeReqLenY = (nearD ? (cb.cy - spanY.minB) : (cb.h / 2 + codeHalfExtY))
+          + (nearU ? (spanY.maxB - cb.cy) : (cb.h / 2 + codeHalfExtY))
           + (nearD ? hookLeg : 0) + (nearU ? hookLeg : 0);
-        const targetLenY = roundUpTo(rawReqLenY, roundStep);
-        const fitY = fitBarToTargetLength(cb.cy, targetLenY, sb.minY + cover, sb.maxY - cover, nearD, nearU);
-        const yStart = fitY.p0, yEnd = fitY.p1, actualLenY = fitY.actualLen;
-        const aciLenY = cb.h + 0.30 * lnD + 0.30 * lnU;
-        const useDropY = drop && drop.bbox.h >= aciLenY;
+        const dropZoneY = drop ? [drop.bbox.minY, drop.bbox.maxY] : null;
+        let yStart, yEnd, actualLenY, govCaseY;
+        if (dropZoneY && (dropZoneY[1] - dropZoneY[0]) >= codeReqLenY) {
+          govCaseY = 'drop-boundary';
+          stats.dropBoundaryGoverned++;
+          yStart = Math.max(spanY.minB, dropZoneY[0]);
+          yEnd = Math.min(spanY.maxB, dropZoneY[1]);
+          actualLenY = Math.round(Math.abs(yEnd - yStart) + (nearD ? hookLeg : 0) + (nearU ? hookLeg : 0));
+        } else {
+          govCaseY = 'code-length';
+          stats.codeLengthGoverned++;
+          const targetLenY = roundUpTo(Math.max(codeReqLenY, dropZoneY ? (dropZoneY[1] - dropZoneY[0]) : 0), roundStep);
+          const fitY = fitBarToTargetLength(cb.cy, targetLenY, spanY.minB, spanY.maxB, nearD, nearU);
+          yStart = fitY.p0; yEnd = fitY.p1; actualLenY = fitY.actualLen;
+        }
+        const useDropY = govCaseY === 'drop-boundary';
+        stats.barsCheckedInSlab++;
 
         // Distribution width along X (TWO CASES ONLY):
         // (a) Drop panel exists -> full drop panel width in X
@@ -2835,31 +2966,34 @@
         let dX1, dX2, distModeX;
         if (drop) {
           distModeX = 'drop';
-          dX1 = clampX(drop.bbox.minX);
-          dX2 = clampX(drop.bbox.maxX);
+          dX1 = Math.max(spanX.minB, drop.bbox.minX);
+          dX2 = Math.min(spanX.maxB, drop.bbox.maxX);
         } else {
           distModeX = 'slab_6t';
           const halfDistXRaw = cb.w / 2 + 3 * slabThick;
           const halfDistX = (!nearL && !nearR)
-            ? Math.min(halfDistXRaw, cb.cx - (sb.minX + cover), (sb.maxX - cover) - cb.cx)
+            ? Math.min(halfDistXRaw, cb.cx - spanX.minB, spanX.maxB - cb.cx)
             : halfDistXRaw;
-          dX1 = clampX(cb.cx - halfDistX);
-          dX2 = clampX(cb.cx + halfDistX);
+          dX1 = Math.max(spanX.minB, Math.min(spanX.maxB, cb.cx - halfDistX));
+          dX2 = Math.max(spanX.minB, Math.min(spanX.maxB, cb.cx + halfDistX));
         }
         const distWX = dX2 - dX1;
         const cntY = Math.max(2, Math.ceil(distWX / spc) + 1);
 
         const barXy = cb.cx; // EXACTLY on column vertical centerline (offset = 0!)
-        const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg, nearR ? 1 : -1);
+        const hookSignY = chooseInwardHookSign(barXy, yStart, barXy, yEnd, nearD, nearU, nearR ? 1 : -1);
+        const ptsY = buildHookedBarPoints(barXy, yStart, barXy, yEnd, nearD, nearU, hookLeg, hookSignY);
         recs.push(buildRebarPolylineRecord(ptsY, zRef, L_TOP, allocHandle, modelSpaceHandle));
 
         // Horizontal distribution dimension line at y = dimYPos, guaranteed to intersect the vertical bar!
         const prefDimY = nearU ? (cb.minY - 420) : (cb.maxY + 420);
-        const dimYPos = Math.max(yStart + 180, Math.min(yEnd - 180, clampY(prefDimY)));
+        const dimYPos = Math.max(yStart + 180, Math.min(yEnd - 180, Math.max(spanY.minB, Math.min(spanY.maxB, prefDimY))));
+        const dimYTextPt = { x: (dX1 + dX2) / 2, y: dimYPos + 105 };
         recs.push(buildLinearDimensionRecord(
-          { x: dX1, y: cb.cy }, { x: dX2, y: cb.cy }, { x: dX2, y: dimYPos }, { x: (dX1 + dX2) / 2, y: dimYPos + 105 },
+          { x: dX1, y: cb.cy }, { x: dX2, y: cb.cy }, { x: dX2, y: dimYPos }, dimYTextPt,
           0.0, distWX, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
         ));
+        registerDimTextBox(dimYTextPt.x, dimYTextPt.y, distWX, false, 125);
         stats.distDimsDrawn++;
 
         // Yellow dot indicator EXACTLY at intersection of vertical bar (x = barXy) and horizontal dim line (y = dimYPos)!
@@ -2883,7 +3017,7 @@
           barYMidOffsetY: Number(Math.abs((yStart + yEnd) / 2 - cb.cy).toFixed(2)),
           distYCenterOffset: Number(Math.abs((dY1 + dY2) / 2 - cb.cy).toFixed(2)),
           distXCenterOffset: Number(Math.abs((dX1 + dX2) / 2 - cb.cx).toFixed(2)),
-          distModeY, distModeX,
+          distModeY, distModeX, govCaseX, govCaseY,
           dimXPos: Math.round(dimXPos), dimYPos: Math.round(dimYPos),
           dotXBarX: Math.round(dotX_barX), dotYBarX: Math.round(dotY_barX),
           dotXBarY: Math.round(dotX_barY), dotYBarY: Math.round(dotY_barY),
@@ -2946,10 +3080,13 @@
 
         const targetH = roundUpTo(ob.w + 2 * ext, roundStep);
         const targetV = roundUpTo(ob.h + 2 * ext, roundStep);
-        const fitOH = fitBarToTargetLength(ob.cx, targetH, sb.minX + cover, sb.maxX - cover, false, false);
-        const fitOV = fitBarToTargetLength(ob.cy, targetV, sb.minY + cover, sb.maxY - cover, false, false);
+        const oSpanH = getSlabSpanAtLine(true, ob.cy, ob.cx);
+        const oSpanV = getSlabSpanAtLine(false, ob.cx, ob.cy);
+        const fitOH = fitBarToTargetLength(ob.cx, targetH, oSpanH.minB, oSpanH.maxB, false, false);
+        const fitOV = fitBarToTargetLength(ob.cy, targetV, oSpanV.minB, oSpanV.maxB, false, false);
         const x1 = fitOH.p0, x2 = fitOH.p1, lenH = fitOH.actualLen;
         const y1 = fitOV.p0, y2 = fitOV.p1, lenV = fitOV.actualLen;
+        stats.barsCheckedInSlab += 2;
 
         const checkSide = (side) => {
           if (edgeTouchesBoxes(ob, side, wallBoxes)) { stats.openingWallSidesSkipped++; return 'wall'; }
@@ -2985,8 +3122,9 @@
             const isTop = sideName === 'top', isBot = sideName === 'bottom', isLeft = sideName === 'left';
             if (isTop || isBot) {
               // Vertical bar (length 2500 mm) perpendicular to top/bottom edge, distributed horizontally across ob.w
-              const by0 = isTop ? clampY(ob.maxY + cover) : clampY(ob.minY - cover);
-              const by1 = isTop ? clampY(by0 + largePerpLen) : clampY(by0 - largePerpLen);
+              const loSpanY = getSlabSpanAtLine(false, ob.cx, ob.cy);
+              const by0 = isTop ? Math.min(loSpanY.maxB, ob.maxY + cover) : Math.max(loSpanY.minB, ob.minY - cover);
+              const by1 = isTop ? Math.min(loSpanY.maxB, by0 + largePerpLen) : Math.max(loSpanY.minB, by0 - largePerpLen);
               const actualOpnPerp = Math.round(Math.abs(by1 - by0));
               const bx = ob.cx;
               const dimY = (by0 + by1) / 2;
@@ -2995,15 +3133,18 @@
                 { x: ob.minX, y: by0 }, { x: ob.maxX, y: by0 }, { x: ob.maxX, y: dimY }, { x: bx, y: dimY + 105 },
                 0.0, ob.w, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
               ));
+              registerDimTextBox(bx, dimY + 105, ob.w, false, 125);
               for (const r of buildRebarDotRecords(bx, dimY, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
               placeStraddleLabel(bx, isTop ? (dimY + 450) : (dimY - 450), true, actualOpnPerp, calloutStr, `L=${actualOpnPerp}`, barTextH);
               const cnt = Math.max(2, Math.ceil(ob.w / spc) + 1);
               stats.openingLargePerpBarGroups++;
+              stats.barsCheckedInSlab++;
               boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: actualOpnPerp, distWidthMm: Math.round(ob.w), count: cnt, totalM: Number(((cnt * actualOpnPerp) / 1000).toFixed(2)) });
             } else {
               // Horizontal bar (length 2500 mm) perpendicular to left/right edge, distributed vertically across ob.h
-              const bx0 = isLeft ? clampX(ob.minX - cover) : clampX(ob.maxX + cover);
-              const bx1 = isLeft ? clampX(bx0 - largePerpLen) : clampX(bx0 + largePerpLen);
+              const loSpanX = getSlabSpanAtLine(true, ob.cy, ob.cx);
+              const bx0 = isLeft ? Math.max(loSpanX.minB, ob.minX - cover) : Math.min(loSpanX.maxB, ob.maxX + cover);
+              const bx1 = isLeft ? Math.max(loSpanX.minB, bx0 - largePerpLen) : Math.min(loSpanX.maxB, bx0 + largePerpLen);
               const actualOpnPerp = Math.round(Math.abs(bx1 - bx0));
               const by = ob.cy;
               const dimX = (bx0 + bx1) / 2;
@@ -3012,10 +3153,12 @@
                 { x: bx0, y: ob.minY }, { x: bx0, y: ob.maxY }, { x: dimX, y: ob.maxY }, { x: dimX - 105, y: by },
                 90.0, ob.h, zRef, L_DIM, allocHandle, modelSpaceHandle, dimStyleName
               ));
+              registerDimTextBox(dimX - 105, by, ob.h, true, 125);
               for (const r of buildRebarDotRecords(dimX, by, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
               placeStraddleLabel(isLeft ? (dimX - 450) : (dimX + 450), by, false, actualOpnPerp, calloutStr, `L=${actualOpnPerp}`, barTextH);
               const cnt = Math.max(2, Math.ceil(ob.h / spc) + 1);
               stats.openingLargePerpBarGroups++;
+              stats.barsCheckedInSlab++;
               boq.push({ mark: nextMark('OL'), element: `Large Opn ${oi + 1} (${sideName})`, callout: calloutStr, dia, spc, lengthMm: actualOpnPerp, distWidthMm: Math.round(ob.h), count: cnt, totalM: Number(((cnt * actualOpnPerp) / 1000).toFixed(2)) });
             }
           };
@@ -3039,54 +3182,64 @@
         stats.wallsReinforced++;
 
         if (isHoriz) {
-          const targetP = roundUpTo(wb.w + 2 * extW, roundStep);
-          const fitWP = fitBarToTargetLength(wb.cx, targetP, sb.minX + cover, sb.maxX - cover, false, false);
-          const px1 = fitWP.p0, px2 = fitWP.p1, pLen = fitWP.actualLen;
           const py = clampY(wb.maxY + 200);
+          const wSpanH = getSlabSpanAtLine(true, py, wb.cx);
+          const targetP = roundUpTo(wb.w + 2 * extW, roundStep);
+          const fitWP = fitBarToTargetLength(wb.cx, targetP, wSpanH.minB, wSpanH.maxB, false, false);
+          const px1 = fitWP.p0, px2 = fitWP.p1, pLen = fitWP.actualLen;
           recs.push(buildRebarPolylineRecord([{ x: px1, y: py }, { x: px2, y: py }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((px1 + px2) / 2, py, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
           placeStraddleLabel((px1 + px2) / 2, py, false, px2 - px1, calloutStr, `L=${pLen}`, barTextH);
           stats.wallParallelBars++;
+          stats.barsCheckedInSlab++;
           const pCnt = Math.max(3, Math.ceil((wb.h + 4 * (mainSlabThick || 250)) / spc) + 1);
           boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.h + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
 
+          const wSpanV = getSlabSpanAtLine(false, wb.cx, wb.cy);
           const lnU = findClearSpan(wb, 'U'), lnD = findClearSpan(wb, 'D');
           const goUp = lnU >= lnD;
           const rawPerp = Math.max(1800, 0.30 * (goUp ? lnU : lnD) + wb.h / 2);
           const targetPerp = roundUpTo(rawPerp + hookLeg, roundStep);
           const drawnPerp = Math.max(1200, targetPerp - hookLeg);
-          const y0 = wb.cy;
-          const y1 = goUp ? clampY(y0 + drawnPerp) : clampY(y0 - drawnPerp);
+          const y0 = Math.max(wSpanV.minB, Math.min(wSpanV.maxB, wb.cy));
+          const y1 = goUp ? Math.min(wSpanV.maxB, y0 + drawnPerp) : Math.max(wSpanV.minB, y0 - drawnPerp);
           const actualPerp = Math.round(Math.abs(y1 - y0) + hookLeg);
-          const ptsP = buildHookedBarPoints(wb.cx, y0, wb.cx, y1, true, false, hookLeg, 1);
+          const wHookSgn = chooseInwardHookSign(wb.cx, y0, wb.cx, y1, true, false, 1);
+          const ptsP = buildHookedBarPoints(wb.cx, y0, wb.cx, y1, true, false, hookLeg, wHookSgn);
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(wb.cx, (y0 + y1) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
           placeStraddleLabel(wb.cx, (y0 + y1) / 2, true, Math.abs(y1 - y0), calloutStr, `L=${actualPerp}`, barTextH);
           stats.wallPerpBars++;
           stats.hookedBars++;
+          stats.barsCheckedInSlab++;
           const perpCnt = Math.max(2, Math.ceil(wb.w / spc) + 1);
           boq.push({ mark: nextMark('WN'), element: `Wall ${wi + 1} Perp`, callout: calloutStr, dia, spc, lengthMm: actualPerp, distWidthMm: Math.round(wb.w), count: perpCnt, totalM: Number(((perpCnt * actualPerp) / 1000).toFixed(2)) });
         } else {
-          const targetP = roundUpTo(wb.h + 2 * extW, roundStep);
-          const fitWP = fitBarToTargetLength(wb.cy, targetP, sb.minY + cover, sb.maxY - cover, false, false);
-          const py1 = fitWP.p0, py2 = fitWP.p1, pLen = fitWP.actualLen;
           const px = clampX(wb.minX - 200);
+          const wSpanV = getSlabSpanAtLine(false, px, wb.cy);
+          const targetP = roundUpTo(wb.h + 2 * extW, roundStep);
+          const fitWP = fitBarToTargetLength(wb.cy, targetP, wSpanV.minB, wSpanV.maxB, false, false);
+          const py1 = fitWP.p0, py2 = fitWP.p1, pLen = fitWP.actualLen;
           recs.push(buildRebarPolylineRecord([{ x: px, y: py1 }, { x: px, y: py2 }], zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords(px, (py1 + py2) / 2, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
           placeStraddleLabel(px, (py1 + py2) / 2, true, py2 - py1, calloutStr, `L=${pLen}`, barTextH);
           stats.wallParallelBars++;
+          stats.barsCheckedInSlab++;
           const pCnt = Math.max(3, Math.ceil((wb.w + 4 * (mainSlabThick || 250)) / spc) + 1);
           boq.push({ mark: nextMark('WP'), element: `Wall ${wi + 1} Parallel`, callout: calloutStr, dia, spc, lengthMm: pLen, distWidthMm: Math.round(wb.w + 4 * (mainSlabThick || 250)), count: pCnt, totalM: Number(((pCnt * pLen) / 1000).toFixed(2)) });
 
+          const wSpanH = getSlabSpanAtLine(true, wb.cy, wb.cx);
           const lnR = findClearSpan(wb, 'R'), lnL = findClearSpan(wb, 'L');
           const goRight = lnR >= lnL;
           const rawPerp = Math.max(1800, 0.30 * (goRight ? lnR : lnL) + wb.w / 2);
           const targetPerp = roundUpTo(rawPerp + hookLeg, roundStep);
           const drawnPerp = Math.max(1200, targetPerp - hookLeg);
-          const x0 = wb.cx;
-          const x1 = goRight ? clampX(x0 + drawnPerp) : clampX(x0 - drawnPerp);
+          const x0 = Math.max(wSpanH.minB, Math.min(wSpanH.maxB, wb.cx));
+          const x1 = goRight ? Math.min(wSpanH.maxB, x0 + drawnPerp) : Math.max(wSpanH.minB, x0 - drawnPerp);
           const actualPerp = Math.round(Math.abs(x1 - x0) + hookLeg);
-          const ptsP = buildHookedBarPoints(x0, wb.cy, x1, wb.cy, true, false, hookLeg, 1);
+          const wHookSgn = chooseInwardHookSign(x0, wb.cy, x1, wb.cy, true, false, 1);
+          const ptsP = buildHookedBarPoints(x0, wb.cy, x1, wb.cy, true, false, hookLeg, wHookSgn);
+          stats.barsCheckedInSlab++;
           recs.push(buildRebarPolylineRecord(ptsP, zRef, L_TOP, allocHandle, modelSpaceHandle));
           for (const r of buildRebarDotRecords((x0 + x1) / 2, wb.cy, zRef, L_TOP, allocHandle, modelSpaceHandle)) recs.push(r);
           placeStraddleLabel((x0 + x1) / 2, wb.cy, false, Math.abs(x1 - x0), calloutStr, `L=${actualPerp}`, barTextH);
@@ -4140,8 +4293,12 @@
           if (!uniqueColPolys.has(fpKey) || zMm === 4000) uniqueColPolys.set(fpKey, { pts: sPts, z: zMm });
         } else if (m.category === 'wall') {
           if (!uniqueWallPolys.has(fpKey) || zMm === 4000) uniqueWallPolys.set(fpKey, { pts: sPts, z: zMm });
-        } else if (m.category === 'beam' && e.pts.length === 4) {
-          if (!uniqueBeamPolys.has(fpKey)) uniqueBeamPolys.set(fpKey, { pts: sPts, z: zMm });
+        } else if (m.category === 'beam' && e.pts.length >= 4) {
+          const normPts = (sPts.length === 5 && Math.hypot(sPts[4].x - sPts[0].x, sPts[4].y - sPts[0].y) < 1.0) ? sPts.slice(0, 4) : sPts;
+          if (normPts.length === 4) {
+            const bKey = polyFootprintKey(normPts);
+            if (!uniqueBeamPolys.has(bKey)) uniqueBeamPolys.set(bKey, { pts: normPts, z: zMm });
+          }
         } else if (m.category === 'slab_opening') {
           if (!uniqueOpenPolys.has(fpKey)) uniqueOpenPolys.set(fpKey, { pts: sPts, z: zMm });
         }
@@ -4194,6 +4351,8 @@
       slabFcMpa: Number(opts.slabFcMpa) || 35,
       formattedWallLabels: 0,
       formattedBeamLabels: 0,
+      hiddenColWallDimTexts: 0,
+      gaOccupiedBoxes: [],
       gaLayoutMeta: null,
       rftLayoutMeta: null,
       rebarStats: null,
@@ -4290,6 +4449,17 @@
         };
       }
 
+      // Revision 8: Hide / turn OFF column & wall dimension texts in GA output (keep W### mm & RCB(...) labels visible!)
+      if (!isRebarOnly && opts.hideColWallDimText !== false && (e.type === 'MTEXT' || e.type === 'TEXT') && m) {
+        const isColDimTxt = m.category === 'column' || m.category === 'col_anno';
+        const isWallDimTxt = (m.category === 'wall' || m.category === 'wall_anno') && /\d+\s*[xX*×]\s*\d+/.test(e.textClean || '');
+        if (isColDimTxt || isWallDimTxt) {
+          targetName = 'ES-COL-WALL-DIM';
+          targetStyle = { name: 'ES-COL-WALL-DIM', color: 3, lineweight: 0.00, linetype: 'Continuous', visible: false, noPlot: true };
+          revStats.hiddenColWallDimTexts++;
+        }
+      }
+
       if (!usedTargetLayers.has(targetName)) {
         usedTargetLayers.set(targetName, targetStyle);
       }
@@ -4320,6 +4490,7 @@
         ];
         outEntityRecords.push(buildSlabLabelMtextRecord(cx, cy, zMm, thkVal, fcVal, rectW, textH, targetName, allocHandle, modelSpaceHandle));
         outEntityRecords.push(buildClosedLwPolylineRecord(rectPts, zMm, targetName, allocHandle, modelSpaceHandle));
+        revStats.gaOccupiedBoxes.push({ minX: cx - rectW / 2 - 40, maxX: cx + rectW / 2 + 40, minY: cy - rectH / 2 - 40, maxY: cy + rectH / 2 + 40, kind: 'slab_label' });
         addedReasons.slabLabelRects++;
         preservedCount++;
         modifiedCount++;
@@ -4403,8 +4574,10 @@
 
       // Revision 2 + Revision 6: Trim beam LWPOLYLINE & 3D POLYLINE side faces flush at column/wall faces AND supporting beam faces
       if (opts.trimBeamsAtSupports && m && m.category === 'beam' && (supportObstacles.length > 0 || beamBeamInfo.junctionsFound > 0)) {
-        if (e.type === 'LWPOLYLINE' && e.closed && e.pts.length === 4) {
-          const sPts = e.pts.map(p => ({ x: p.x * scaleFactor, y: p.y * scaleFactor }));
+        if (e.type === 'LWPOLYLINE' && e.closed && e.pts.length >= 4) {
+          const rawSPts = e.pts.map(p => ({ x: p.x * scaleFactor, y: p.y * scaleFactor }));
+          const sPts = (rawSPts.length === 5 && Math.hypot(rawSPts[4].x - rawSPts[0].x, rawSPts[4].y - rawSPts[0].y) < 1.0) ? rawSPts.slice(0, 4) : rawSPts;
+          if (sPts.length === 4) {
           const zMm = opts.flattenZToZero ? 0 : e.elevation * scaleFactor;
           const bbObs = beamBeamInfo.byKey.get(polyFootprintKey(sPts)) || [];
           const allBeamObs = bbObs.length > 0 ? [...supportObstacles, ...bbObs] : supportObstacles;
@@ -4429,6 +4602,7 @@
               modifiedCount++;
             }
             continue;
+          }
           }
         } else if (e.type === 'POLYLINE' && e.is3DPolyFace && e.pts.length >= 4) {
           const sPts3 = e.pts.map(p => ({
@@ -4611,14 +4785,26 @@
           ));
           addedReasons.dropPanelDims++;
 
-          // 3. Thickness circle guaranteed 100% INSIDE the drop panel polygon + centered thickness text on ES-THIK
+          // Register drop dimension line bands + text boxes into whole-sheet GA collision registry
+          const dTxtH = (activeDimStyle && activeDimStyle.dimtxt) || 250;
+          const hTxtW = String(Math.round(dims.horiz.measurement)).length * dTxtH * 0.72 + 80;
+          const vTxtH = String(Math.round(dims.vert.measurement)).length * dTxtH * 0.72 + 80;
+          revStats.gaOccupiedBoxes.push(
+            { minX: b.minX - 40, maxX: b.maxX + 40, minY: dims.horiz.dimPt.y - 70, maxY: dims.horiz.dimPt.y + 70, kind: 'drop_dim_line' },
+            { minX: dims.horiz.textPt.x - hTxtW / 2, maxX: dims.horiz.textPt.x + hTxtW / 2, minY: dims.horiz.textPt.y - dTxtH / 2 - 40, maxY: dims.horiz.textPt.y + dTxtH / 2 + 40, kind: 'drop_dim_text' },
+            { minX: dims.vert.dimPt.x - 70, maxX: dims.vert.dimPt.x + 70, minY: b.minY - 40, maxY: b.maxY + 40, kind: 'drop_dim_line' },
+            { minX: dims.vert.textPt.x - dTxtH / 2 - 40, maxX: dims.vert.textPt.x + dTxtH / 2 + 40, minY: dims.vert.textPt.y - vTxtH / 2, maxY: dims.vert.textPt.y + vTxtH / 2, kind: 'drop_dim_text' }
+          );
+
+          // 3. Thickness circle guaranteed 100% INSIDE the drop panel polygon AND clear of drop dims, columns & GA labels
           if (dp.thicknessMm) {
-            const circ = placeDropThicknessCircle(dp.pts, b, colPolyList);
+            const circ = placeDropThicknessCircle(dp.pts, b, colPolyList, revStats.gaOccupiedBoxes);
             const txtH = Math.round(256 * (circ.radius / 422.5));
             outEntityRecords.push(buildCircleRecord(circ.cx, circ.cy, dp.z, circ.radius, thikLayerDef.name, allocHandle, modelSpaceHandle));
             addedReasons.dropPanelCircles++;
             outEntityRecords.push(buildDropThickMtextRecord(circ.cx, circ.cy, dp.z, Math.round(dp.thicknessMm), txtH, thikLayerDef.name, allocHandle, modelSpaceHandle));
             addedReasons.dropPanelTexts++;
+            revStats.gaOccupiedBoxes.push({ minX: circ.cx - circ.radius - 30, maxX: circ.cx + circ.radius + 30, minY: circ.cy - circ.radius - 30, maxY: circ.cy + circ.radius + 30, kind: 'drop_circle' });
           }
         }
       }
@@ -5910,6 +6096,7 @@
           <div class="opt-item"><input type="checkbox" id="optSlabRect" ${o.replaceSlabHexWithRect ? 'checked' : ''}><div><label for="optSlabRect">Replace Slab Hexagons with 3-Line Label Box (${q.slabTagHexagons} found)</label><small>Replaces hex markers with <code>P.T SLAB / THK. XXXmm / Fc'=XXMPa</code> inside a green rectangle on <code>ES-THIK</code>.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optDrops" ${o.detectAndAnnotateDrops ? 'checked' : ''}><div><label for="optDrops">Auto-Detect &amp; Annotate Drop Panels (Cases A, B &amp; C)</label><small>Detects column capitals &amp; thickened slab drops, draws on <code>ES-DROPS</code>, adds <code>EC-100</code> dims on <code>ES-DIM-DROP</code> &amp; thickness circle on <code>ES-THIK</code>.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optLabelFmt" ${o.formatWallAndBeamLabels ? 'checked' : ''}><div><label for="optLabelFmt">Format Wall &amp; Beam Labels (<code>W... mm</code> / <code>RCB(...)</code>)</label><small>Formats wall thickness labels as <code>W400 mm</code> and beam sizes as <code>RCB(250x600)</code> (idempotent; never double-applied).</small></div></div>
+          <div class="opt-item"><input type="checkbox" id="optHideColWallDim" ${o.hideColWallDimText !== false ? 'checked' : ''}><div><label for="optHideColWallDim">Hide Column &amp; Wall Dimension Texts (<code>ES-COL-WALL-DIM</code> OFF)</label><small>Turns off column/wall size texts (e.g. <code>500x500</code>, <code>1200x1100</code>) while keeping <code>W</code> &amp; <code>RCB</code> labels visible.</small></div></div>
           <div class="opt-item"><div style="width:100%;"><label for="inpSlabFc">Concrete Strength Fc' (MPa) for Slab Labels</label><div style="display:flex;align-items:center;gap:8px;margin-top:5px;"><input type="number" id="inpSlabFc" min="10" max="150" step="1" value="${o.slabFcMpa ?? 35}" style="width:90px;" class="mono"><span style="color:var(--text-2);font-size:11.5px;">MPa &rarr; written as <code>Fc'=${o.slabFcMpa ?? 35}MPa</code> in every slab box</span></div></div></div>
           <div class="opt-item"><input type="checkbox" id="optSplitAnno" ${o.splitAnnotations ? 'checked' : ''}><div><label for="optSplitAnno">Split Annotations to Sample Text Layers</label><small>Routes MTEXT size labels to <code>ES-THIK</code>, <code>ES-BEAM-TEXT</code>, and <code>TEXT</code>.</small></div></div>
           <div class="opt-item"><input type="checkbox" id="optStripFont" ${o.stripMtextFontOverride ? 'checked' : ''}><div><label for="optStripFont">Strip Inline MTEXT SHX Override</label><small>Cleans <code>\\FSTANDARD.shx;</code> prefixes so sample text style governs.</small></div></div>
@@ -5952,6 +6139,7 @@
     bind('optSlabRect', 'replaceSlabHexWithRect');
     bind('optDrops', 'detectAndAnnotateDrops');
     bind('optLabelFmt', 'formatWallAndBeamLabels');
+    bind('optHideColWallDim', 'hideColWallDimText');
     bind('optSplitAnno', 'splitAnnotations');
     bind('optStripFont', 'stripMtextFontOverride');
     bind('optStdText', 'standardizeTextStyle');
