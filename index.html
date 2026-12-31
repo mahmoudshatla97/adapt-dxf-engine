@@ -2414,26 +2414,22 @@
     return { records: recs, bbox };
   }
 
-  // Permanent Skill (Rev 12): GA Filleted Beam-to-Beam Junction Solver (whole-plan scan)
-  // Detects every perpendicular beam-beam junction (T, L-corner, cross), trims against columns/walls,
-  // extends L-corner centerline stops to far face, and merges connected beams via unionOrthogonalRects
-  // into ONE clean continuous filleted outer outline with ZERO internal crossing or seam lines.
-  function analyzeBeamBeamIntersections(uniqueBeamPolys, supportObstacles = []) {
+  // Permanent Skill (Rev 13 — Revision 12 fillet permanently cancelled):
+  // GA Beam-to-Beam Intersection Trim (whole-plan scan).
+  // Keeps every supporting (carrying) beam continuous as its own individual rectangle,
+  // and trims only the supported (carried) beam excess inside the supporting beam so the
+  // supported beam stops flush at the face of the supporting beam. Never merges or fillets beams.
+  function analyzeBeamBeamIntersections(uniqueBeamPolys) {
     const entries = [...uniqueBeamPolys.entries()].map(([key, v]) => ({ key, pts: v.pts, bbox: polyBBox2D(v.pts), z: v.z }));
     const byKey = new Map();
-    const adj = new Map(entries.map(e => [e.key, new Set()]));
     const junctions = [];
-    const touchTol = 25.0; // Catch both penetrating overlaps AND flush/near-touching T & L beam junctions
-
     for (let i = 0; i < entries.length; i++) {
       for (let j = i + 1; j < entries.length; j++) {
         const A = entries[i], B = entries[j];
         const a = A.bbox, b = B.bbox;
         const ovX = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
         const ovY = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
-        if (ovX < -touchTol || ovY < -touchTol) continue;
-        // Must overlap in at least one axis by > 20 mm and at least touch in the other axis
-        if (Math.max(ovX, ovY) <= 20.0) continue;
+        if (ovX <= 2.0 || ovY <= 2.0) continue; // Only true interior overlap (end-to-end / face-touching has no excess)
         const aHoriz = a.w >= a.h, bHoriz = b.w >= b.h;
         if (aHoriz === bHoriz) continue; // Parallel / collinear beams
 
@@ -2445,6 +2441,7 @@
         } else if (bThroughA && !aThroughB) {
           supporting = B; supported = A; reason = 'continuous-through';
         } else {
+          // Cross or L-corner tie-breaker: wider beam carries narrower; if equal width, longer span carries shorter
           const wA = Math.min(a.w, a.h), wB = Math.min(b.w, b.h);
           const lA = Math.max(a.w, a.h), lB = Math.max(b.w, b.h);
           if (Math.abs(wA - wB) > 5) {
@@ -2455,76 +2452,13 @@
         }
         if (!byKey.has(supported.key)) byKey.set(supported.key, []);
         byKey.get(supported.key).push(supporting.pts);
-        adj.get(A.key).add(B.key);
-        adj.get(B.key).add(A.key);
         junctions.push({
           supportingKey: supporting.key, supportedKey: supported.key, reason,
           overlapMm: `${Math.round(ovX)}x${Math.round(ovY)}`
         });
       }
     }
-
-    // Build connected components of intersecting/touching beams and compute clean FILLETED union outlines!
-    const entryByKey = new Map(entries.map(e => [e.key, e]));
-    const visited = new Set();
-    const filletedByKey = new Map(); // key -> { leader: bool, polys: [...], mergedAway: bool }
-    let filletedComponents = 0;
-
-    for (const e of entries) {
-      if (visited.has(e.key) || adj.get(e.key).size === 0) continue;
-      const compKeys = [];
-      const q = [e.key];
-      visited.add(e.key);
-      while (q.length) {
-        const cur = q.shift();
-        compKeys.push(cur);
-        for (const nxt of adj.get(cur)) {
-          if (!visited.has(nxt)) { visited.add(nxt); q.push(nxt); }
-        }
-      }
-      if (compKeys.length < 2) continue;
-
-      // Trim each beam in the component against columns/walls first, then close tiny <=25mm junction gaps
-      const compRects = [];
-      for (const k of compKeys) {
-        const bm = entryByKey.get(k);
-        const trimmed = supportObstacles.length > 0 ? computeTrimmedBeamRects(bm.pts, supportObstacles) : { trimmed: false, rects: [bm.pts] };
-        const rectsToUse = trimmed.trimmed ? trimmed.rects : [bm.pts];
-        for (const rPts of rectsToUse) {
-          const rb = polyBBox2D(rPts);
-          compRects.push({ x1: rb.minX, y1: rb.minY, x2: rb.maxX, y2: rb.maxY });
-        }
-      }
-      // Close any flush/gap <= 25mm between touching perpendicular rects in the component so union is 1 seamless polygon
-      for (let i = 0; i < compRects.length; i++) {
-        for (let j = i + 1; j < compRects.length; j++) {
-          const a = compRects[i], b = compRects[j];
-          const aH = (a.x2 - a.x1) >= (a.y2 - a.y1), bH = (b.x2 - b.x1) >= (b.y2 - b.y1);
-          if (aH === bH) continue;
-          const ovX = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
-          const ovY = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
-          if (ovX >= -touchTol && ovX <= 2 && ovY > 20) {
-            if (a.x2 <= b.x1 + 2) a.x2 = b.x1 + 5;
-            else if (b.x2 <= a.x1 + 2) b.x2 = a.x1 + 5;
-          }
-          if (ovY >= -touchTol && ovY <= 2 && ovX > 20) {
-            if (a.y2 <= b.y1 + 2) a.y2 = b.y1 + 5;
-            else if (b.y2 <= a.y1 + 2) b.y2 = a.y1 + 5;
-          }
-        }
-      }
-      const mergedPolys = unionOrthogonalRects(compRects);
-      if (mergedPolys.length > 0) {
-        filletedComponents++;
-        const leaderKey = compKeys[0];
-        filletedByKey.set(leaderKey, { leader: true, polys: mergedPolys, mergedAway: false });
-        for (let c = 1; c < compKeys.length; c++) {
-          filletedByKey.set(compKeys[c], { leader: false, polys: [], mergedAway: true });
-        }
-      }
-    }
-
-    return { byKey, filletedByKey, filletedComponents, junctionsFound: junctions.length, junctions };
+    return { byKey, junctionsFound: junctions.length, junctions };
   }
 
   // Main Reinforcement Generator — ACI 318-19 Fig. 8.7.4.1.3a + SAMPLE.dxf + Beam-Side Opening Skip + Non-Overlapping Labels
@@ -4611,12 +4545,11 @@
       ...wallJunc.walls.flatMap(w => w.trimmedRects)
     ];
 
-    // Permanent Skill (Rev 12): GA Filleted Beam-to-Beam Junction Solver (whole-plan scan)
+    // Permanent Skill (Rev 13): GA Beam-to-Beam Intersection Trim (supporting continuous, supported trimmed to face; NO fillet/merge)
     const beamBeamInfo = (opts.trimBeamsAtSupports && opts.trimBeamBeamIntersections !== false && uniqueBeamPolys.size > 1)
-      ? analyzeBeamBeamIntersections(uniqueBeamPolys, supportObstacles)
-      : { byKey: new Map(), filletedByKey: new Map(), filletedComponents: 0, junctionsFound: 0, junctions: [] };
+      ? analyzeBeamBeamIntersections(uniqueBeamPolys)
+      : { byKey: new Map(), junctionsFound: 0, junctions: [] };
     const beamBBoxByKey = [...uniqueBeamPolys.entries()].map(([key, v]) => ({ key, bbox: polyBBox2D(v.pts) }));
-    const emittedFilletedBeamKeys = new Set();
 
     // Determine entity deletions, additions, and target layers
     const deletedReasons = {
@@ -4632,7 +4565,6 @@
       trimmedBeamEntities: 0,
       trimmedBeamSegments: 0,
       beamBeamJunctionsFound: beamBeamInfo.junctionsFound,
-      beamBeamFilleted: beamBeamInfo.junctionsFound,
       beamBeamTrimmedEntities: 0,
       beamBeamTrimmedSegments: 0,
       wallJunctionsFound: wallJunc.totalJunctions,
@@ -4874,32 +4806,7 @@
           const sPts = (rawSPts.length === 5 && Math.hypot(rawSPts[4].x - rawSPts[0].x, rawSPts[4].y - rawSPts[0].y) < 1.0) ? rawSPts.slice(0, 4) : rawSPts;
           if (sPts.length === 4) {
           const zMm = opts.flattenZToZero ? 0 : e.elevation * scaleFactor;
-          const bKey = polyFootprintKey(sPts);
-          const fInfo = beamBeamInfo.filletedByKey.get(bKey);
-          if (fInfo) {
-            if (fInfo.mergedAway) {
-              deletedReasons.trimmedInteriorBeamFaces++;
-              revStats.beamBeamTrimmedEntities++;
-              continue;
-            }
-            const emitId = `${bKey}@${Math.round(zMm)}`;
-            if (!emittedFilletedBeamKeys.has(emitId)) {
-              emittedFilletedBeamKeys.add(emitId);
-              for (const mp of fInfo.polys) {
-                outEntityRecords.push(buildClosedLwPolylineRecord(mp, zMm, targetName, allocHandle, modelSpaceHandle));
-                trimmedBeamPolys.push({ pts: mp, bbox: polyBBox2D(mp) });
-                updateOutBBox(mp, zMm);
-              }
-              revStats.trimmedBeamEntities++;
-              revStats.beamBeamTrimmedEntities++;
-              preservedCount++;
-              modifiedCount++;
-            } else {
-              deletedReasons.trimmedInteriorBeamFaces++;
-            }
-            continue;
-          }
-          const bbObs = beamBeamInfo.byKey.get(bKey) || [];
+          const bbObs = beamBeamInfo.byKey.get(polyFootprintKey(sPts)) || [];
           const allBeamObs = bbObs.length > 0 ? [...supportObstacles, ...bbObs] : supportObstacles;
           const trimRes = allBeamObs.length > 0 ? computeTrimmedBeamRects(sPts, allBeamObs) : { trimmed: false };
           if (trimRes.trimmed) {
